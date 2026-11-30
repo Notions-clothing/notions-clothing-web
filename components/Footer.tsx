@@ -35,7 +35,15 @@ export default function Footer() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-0 md:gap-10 pb-8 md:pb-12 border-b border-[#E6E1D8]">
           {/* Brand Info */}
           <div className="lg:col-span-2 space-y-4 pb-6 md:pb-0 border-b border-[#E6E1D8] md:border-none">
-            <Link href="/" className="inline-block">
+            <a
+              href="/"
+              onClick={(e) => {
+                e.preventDefault();
+                window.location.assign('/');
+              }}
+              className="inline-block cursor-pointer"
+              aria-label="NOTIONS® Home"
+            >
               <Image
                 src="/logo.png"
                 alt="NOTIONS® — Opulent Clothing"
@@ -43,7 +51,7 @@ export default function Footer() {
                 height={46}
                 className="h-9  w-auto object-contain"
               />
-            </Link>
+            </a>
             <p className="text-[#666666] leading-relaxed max-w-sm text-xs">
               NOTIONS® creates refined, opulent apparel and accessories designed for the modern discerning gentleman. Elevating everyday journeys with impeccable tailoring and enduring fabrics.
             </p>

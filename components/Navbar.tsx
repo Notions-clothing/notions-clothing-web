@@ -58,6 +58,14 @@ export default function Navbar() {
     }
   };
 
+  const handleHomeRefresh = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    setMobileMenuOpen(false);
+    setMobileSearchOpen(false);
+    setSearchQuery('');
+    window.location.assign('/');
+  };
+
   return (
     <>
       <header className="sticky top-0 z-40 bg-[#FAF9F5] border-b border-[#EAE5DC] transition-all">
@@ -74,7 +82,12 @@ export default function Navbar() {
                 <Menu className="w-6.5 h-6.5" />
               </button>
 
-              <Link href="/" className="inline-flex items-center relative">
+              <a
+                href="/"
+                onClick={handleHomeRefresh}
+                className="inline-flex items-center relative cursor-pointer"
+                aria-label="NOTIONS® Home"
+              >
                 <Image
                   src="/logo.png"
                   alt="NOTIONS® — Opulent Clothing"
@@ -83,15 +96,37 @@ export default function Navbar() {
                   className="h-9 xs:h-[50px] w-auto object-contain"
                   priority
                 />
-              </Link>
+              </a>
             </div>
 
             {/* Desktop Navigation Links */}
             <nav className="hidden lg:flex items-center space-x-5 xl:space-x-7 text-[13px] tracking-wide font-medium text-[#2B2B2B]">
               {navLinks.map((link) => {
-                const isActive =
-                  pathname === link.href ||
-                  (link.href !== '/' && pathname.startsWith(link.href));
+                const isHome = link.href === '/';
+                const isActive = isHome
+                  ? pathname === '/'
+                  : pathname === link.href || pathname.startsWith(link.href);
+
+                if (isHome) {
+                  return (
+                    <a
+                      key={link.name}
+                      href="/"
+                      onClick={handleHomeRefresh}
+                      className={`relative py-2 transition-colors hover:text-[#143728] cursor-pointer ${
+                        isActive
+                          ? 'text-[#143728] font-semibold'
+                          : 'text-[#333333]'
+                      }`}
+                    >
+                      {link.name}
+                      {isActive && (
+                        <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#143728] rounded-full" />
+                      )}
+                    </a>
+                  );
+                }
+
                 return (
                   <Link
                     key={link.name}
@@ -231,13 +266,20 @@ export default function Navbar() {
         >
           <div>
             <div className="flex items-center justify-between pb-6 border-b border-[#EAE5DC]">
-              <Image
-                src="/logo.png"
-                alt="NOTIONS®"
-                width={136}
-                height={38}
-                className="h-8 w-auto object-contain"
-              />
+              <a
+                href="/"
+                onClick={handleHomeRefresh}
+                className="inline-flex items-center cursor-pointer"
+                aria-label="NOTIONS® Home"
+              >
+                <Image
+                  src="/logo.png"
+                  alt="NOTIONS®"
+                  width={136}
+                  height={38}
+                  className="h-8 w-auto object-contain"
+                />
+              </a>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -249,17 +291,29 @@ export default function Navbar() {
             </div>
 
             <nav className="mt-6 flex flex-col space-y-4">
-              {navLinks.map((link) => (
-                <Link
-                  key={link.name}
-                  href={link.href}
-                  onClick={() => setMobileMenuOpen(false)}
-                  className="text-base font-medium text-[#181818] hover:text-[#143728] py-2 border-b border-[#F0EDE6] flex items-center justify-between"
-                >
-                  <span>{link.name}</span>
-                  <span className="text-xs text-[#999999]">→</span>
-                </Link>
-              ))}
+              {navLinks.map((link) =>
+                link.href === '/' ? (
+                  <a
+                    key={link.name}
+                    href="/"
+                    onClick={handleHomeRefresh}
+                    className="text-base font-medium text-[#181818] hover:text-[#143728] py-2 border-b border-[#F0EDE6] flex items-center justify-between cursor-pointer"
+                  >
+                    <span>{link.name}</span>
+                    <span className="text-xs text-[#999999]">→</span>
+                  </a>
+                ) : (
+                  <Link
+                    key={link.name}
+                    href={link.href}
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="text-base font-medium text-[#181818] hover:text-[#143728] py-2 border-b border-[#F0EDE6] flex items-center justify-between"
+                  >
+                    <span>{link.name}</span>
+                    <span className="text-xs text-[#999999]">→</span>
+                  </Link>
+                )
+              )}
             </nav>
 
             <div className="mt-8 pt-6 border-t border-[#EAE5DC] space-y-3 text-sm">
