@@ -37,7 +37,7 @@ function formatCurrency(amount: number): string {
  */
 function getEmailShell(contentHtml: string, previewText?: string): string {
   const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || 'https://www.notionsonline.in';
-  const senderEmail = process.env.BREVO_SENDER_EMAIL || 'concierge@notionsclothing.com';
+  const senderEmail = process.env.BREVO_SENDER_EMAIL || 'aadithenterprises441@gmail.com';
 
   return `<!DOCTYPE html>
 <html lang="en" xmlns="http://www.w3.org/1999/xhtml">
@@ -297,7 +297,7 @@ export async function sendOrderConfirmationEmail(order: Order): Promise<Dispatch
     };
   }
 
-  const adminEmail = (process.env.ADMIN_EMAIL || process.env.BREVO_SENDER_EMAIL || 'admin@notionsclothing.com').trim();
+  const adminEmail = (process.env.ADMIN_EMAIL || process.env.BREVO_SENDER_EMAIL || 'aadithenterprises441@gmail.com').trim();
   const customerName = escapeHtml(order.customer_name || 'Valued Patron');
   const subject = `Order Confirmed #${order.order_number} - NOTIONS Opulent Clothing`;
   const previewText = `Thank you for your order #${order.order_number}. Total: ${formatCurrency(order.total_amount)}`;

@@ -2173,7 +2173,11 @@ export async function createPasswordResetOtp(
       }
       recipientName = cust.full_name || 'Customer';
     } else if (role === 'admin') {
-      const adminEmail = (process.env.ADMIN_EMAIL || 'admin@notionsclothing.com').toLowerCase();
+      const adminEmail = (
+        process.env.ADMIN_EMAIL ||
+        process.env.BREVO_SENDER_EMAIL ||
+        'aadithenterprises441@gmail.com'
+      ).trim().toLowerCase();
       if (normalizedEmail !== adminEmail) {
         return { success: false, error: 'No administrative account associated with this email.' };
       }

@@ -1301,7 +1301,7 @@ export default function AdminDashboardPage() {
                         required
                         value={adminForgotEmail}
                         onChange={(e) => setAdminForgotEmail(e.target.value)}
-                        placeholder="siyadsidu760@gmail.com"
+                        placeholder="aadithenterprises441@gmail.com"
                         className="w-full px-3.5 py-2.5 text-xs bg-gray-50 border border-gray-300 rounded-xl focus:border-[#143728] focus:outline-none"
                       />
                     </div>
@@ -3136,8 +3136,8 @@ export default function AdminDashboardPage() {
 
                       <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
                         <div>
-                          <p className="font-bold text-gray-900">Brevo SMTP Email</p>
-                          <p className="text-gray-600 mt-0.5">Order &amp; OTP notifications</p>
+                          <p className="font-bold text-gray-900">Brevo SMTP &amp; API Email</p>
+                          <p className="text-gray-600 mt-0.5">aadithenterprises441@gmail.com</p>
                         </div>
                         <span className="px-2.5 py-1 rounded-full bg-emerald-600 text-white font-bold text-[10px]">
                           ACTIVE
