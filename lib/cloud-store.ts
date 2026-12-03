@@ -9,7 +9,8 @@ const CLOUD_KEY = process.env.CLOUDINARY_API_KEY || '439829747216486';
 const CLOUD_SECRET = process.env.CLOUDINARY_API_SECRET || '9sLPFPMON6UV2vYvPsEtvpaj1Mg';
 
 const CLOUD_STORE_PUBLIC_ID = 'notions/db/store.enc';
-const STORE_CACHE_TTL_MS = 2_000; // 2 seconds in-memory cache for fast storefront loads & rapid cross-instance sync
+const STORE_CACHE_TTL_MS = 2_000; // 2s in-memory cache for fast storefront loads & rapid cross-instance sync
+const SUPABASE_TIMEOUT_MS = 4_000;
 const CLOUD_FETCH_TIMEOUT_MS = 4_500;
 
 cloudinary.config({
@@ -20,6 +21,61 @@ cloudinary.config({
 });
 
 const storeFilePath = path.join(process.cwd(), 'data', 'store.json');
+
+// Collections stored as individual rows in Supabase public.site_settings (key = "store:<name>")
+const PUBLIC_COLLECTIONS = [
+  'categories',
+  'sizes',
+  'products',
+  'brands',
+  'banners',
+  'colors',
+  'settings',
+  'brand_showcase',
+] as const;
+
+// Sensitive PII collections encrypted with AES-256-GCM before storing in Supabase JSONB
+const PRIVATE_COLLECTIONS = [
+  'orders',
+  'stock_reservations',
+  'customers',
+  'customer_addresses',
+  'password_reset_otps',
+] as const;
+
+const ALL_COLLECTIONS = [...PUBLIC_COLLECTIONS, ...PRIVATE_COLLECTIONS] as const;
+const PRIVATE_COLLECTION_SET = new Set<string>(PRIVATE_COLLECTIONS);
+
+function getSupabaseConfig(): { url: string; serviceKey: string; projectRef: string } {
+  const url = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const serviceKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    ''
+  ).trim();
+  const match = url.match(/^https?:\/\/([a-z0-9-]+)\.supabase\.co/i);
+  const projectRef = match ? match[1] : '';
+  return { url, serviceKey, projectRef };
+}
+
+export function isSupabasePrimaryEnabled(): boolean {
+  const { url, serviceKey } = getSupabaseConfig();
+  return Boolean(url && serviceKey);
+}
+
+export function getStorageBackendStatus(): {
+  provider: 'supabase' | 'cloudinary_backup';
+  supabaseConfigured: boolean;
+  supabaseProjectRef: string;
+} {
+  const { url, serviceKey, projectRef } = getSupabaseConfig();
+  const enabled = Boolean(url && serviceKey);
+  return {
+    provider: enabled ? 'supabase' : 'cloudinary_backup',
+    supabaseConfigured: enabled,
+    supabaseProjectRef: projectRef || 'vvwizaunsdtnkocwjgwi',
+  };
+}
 
 // Derived 32-byte AES-256 key consistent across local dev and Vercel serverless instances
 function getEncryptionKey(): Buffer {
@@ -43,7 +99,6 @@ function decryptPayload(buf: Buffer): any {
   }
   const magic = buf.subarray(0, 4).toString('ascii');
   if (magic !== 'NTS1') {
-    // Fallback if plain JSON was ever stored
     return JSON.parse(buf.toString('utf8'));
   }
   const iv = buf.subarray(4, 16);
@@ -56,12 +111,154 @@ function decryptPayload(buf: Buffer): any {
   return JSON.parse(jsonString);
 }
 
-// Module-level memory cache shared across warm Lambda invocations
+function encodeSupabaseCollectionValue(collectionName: string, value: any): any {
+  if (!PRIVATE_COLLECTION_SET.has(collectionName)) {
+    return value ?? (collectionName === 'settings' || collectionName === 'brand_showcase' ? {} : []);
+  }
+  const encryptedBase64 = encryptPayload(JSON.stringify(value ?? [])).toString('base64');
+  return {
+    __encrypted: 'NTS1',
+    payload: encryptedBase64,
+  };
+}
+
+function decodeSupabaseCollectionValue(value: any): any {
+  if (value && typeof value === 'object' && value.__encrypted === 'NTS1' && typeof value.payload === 'string') {
+    return decryptPayload(Buffer.from(value.payload, 'base64'));
+  }
+  return value;
+}
+
+// ====================================================
+// SUPABASE POSTGRESQL PRIMARY STORE (public.site_settings)
+// ====================================================
+async function fetchFromSupabase(): Promise<{ found: boolean; data: any | null }> {
+  const { url, serviceKey } = getSupabaseConfig();
+  if (!url || !serviceKey) {
+    return { found: false, data: null };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), SUPABASE_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(
+      `${url}/rest/v1/site_settings?key=like.store:*&select=key,value`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: serviceKey,
+          Authorization: `Bearer ${serviceKey}`,
+          Accept: 'application/json',
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+      }
+    );
+
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`Supabase read HTTP ${res.status}: ${txt.slice(0, 160)}`);
+    }
+
+    const rows: Array<{ key: string; value: any }> = await res.json();
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { found: false, data: null };
+    }
+
+    const assembled: Record<string, any> = {};
+    let hasCatalogRow = false;
+
+    for (const row of rows) {
+      if (!row?.key || !row.key.startsWith('store:')) continue;
+      const colName = row.key.slice('store:'.length);
+      if (colName === '_meta') continue;
+      assembled[colName] = decodeSupabaseCollectionValue(row.value);
+      if (colName === 'products' || colName === 'categories') {
+        hasCatalogRow = true;
+      }
+    }
+
+    if (!hasCatalogRow) {
+      return { found: false, data: null };
+    }
+
+    return { found: true, data: assembled };
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      console.error('Supabase store fetch warning:', err?.message || err);
+    }
+    return { found: false, data: null };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function writeToSupabase(data: any): Promise<boolean> {
+  const { url, serviceKey } = getSupabaseConfig();
+  if (!url || !serviceKey) {
+    return false;
+  }
+
+  const now = new Date().toISOString();
+  const rows: Array<{ key: string; value: any; updated_at: string }> = ALL_COLLECTIONS.map((col) => ({
+    key: `store:${col}`,
+    value: encodeSupabaseCollectionValue(col, data?.[col]),
+    updated_at: now,
+  }));
+
+  rows.push({
+    key: 'store:_meta',
+    value: {
+      updated_at: now,
+      version: 1,
+      counts: {
+        products: Array.isArray(data?.products) ? data.products.length : 0,
+        categories: Array.isArray(data?.categories) ? data.categories.length : 0,
+        banners: Array.isArray(data?.banners) ? data.banners.length : 0,
+        brands: Array.isArray(data?.brands) ? data.brands.length : 0,
+        orders: Array.isArray(data?.orders) ? data.orders.length : 0,
+      },
+    },
+    updated_at: now,
+  });
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), SUPABASE_TIMEOUT_MS + 2_000);
+
+  try {
+    const res = await fetch(`${url}/rest/v1/site_settings`, {
+      method: 'POST',
+      headers: {
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify(rows),
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`Supabase write HTTP ${res.status}: ${txt.slice(0, 200)}`);
+    }
+
+    return true;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// ====================================================
+// MODULE-LEVEL MEMORY CACHE & LOCAL DISK HELPERS
+// ====================================================
 let memoryCache: any | null = null;
 let memoryCacheAt = 0;
 let writeEpoch = 0;
 let inFlightCloudRead: Promise<any | null> | null = null;
-let hasSeededCloud = false;
+let hasSeededPrimary = false;
 
 export function readSeedFromDisk(): any | null {
   try {
@@ -95,7 +292,10 @@ function tryWriteToDisk(data: any): boolean {
   }
 }
 
-async function fetchFromCloud(): Promise<{ found: boolean; data: any | null }> {
+// ====================================================
+// CLOUDINARY ENCRYPTED BACKUP STORE (RESILIENT FALLBACK)
+// ====================================================
+async function fetchFromCloudinary(): Promise<{ found: boolean; data: any | null }> {
   if (!CLOUD_NAME || !CLOUD_KEY || !CLOUD_SECRET) {
     return { found: false, data: null };
   }
@@ -104,7 +304,6 @@ async function fetchFromCloud(): Promise<{ found: boolean; data: any | null }> {
   const timeout = setTimeout(() => controller.abort(), CLOUD_FETCH_TIMEOUT_MS);
 
   try {
-    // Cache-busting version segment forces Cloudinary CDN to return the latest uploaded asset immediately
     const url = `https://res.cloudinary.com/${CLOUD_NAME}/raw/upload/v${Date.now()}/${CLOUD_STORE_PUBLIC_ID}`;
     const res = await fetch(url, {
       cache: 'no-store',
@@ -116,7 +315,7 @@ async function fetchFromCloud(): Promise<{ found: boolean; data: any | null }> {
     }
 
     if (!res.ok) {
-      throw new Error(`Cloud store HTTP ${res.status}`);
+      throw new Error(`Cloud backup HTTP ${res.status}`);
     }
 
     const arrBuf = await res.arrayBuffer();
@@ -124,7 +323,7 @@ async function fetchFromCloud(): Promise<{ found: boolean; data: any | null }> {
     return { found: true, data: parsed };
   } catch (err: any) {
     if (err?.name !== 'AbortError') {
-      console.error('Cloud store fetch warning:', err?.message || err);
+      console.error('Cloud backup fetch warning:', err?.message || err);
     }
     return { found: false, data: null };
   } finally {
@@ -132,7 +331,7 @@ async function fetchFromCloud(): Promise<{ found: boolean; data: any | null }> {
   }
 }
 
-async function uploadToCloud(data: any): Promise<boolean> {
+async function uploadToCloudinary(data: any): Promise<boolean> {
   if (!CLOUD_NAME || !CLOUD_KEY || !CLOUD_SECRET) {
     return false;
   }
@@ -160,23 +359,40 @@ async function uploadToCloud(data: any): Promise<boolean> {
 
 /**
  * Loads the authoritative store with fast in-memory caching, concurrent request coalescing,
- * permanent cloud persistence across Vercel instances, and safe local fallback.
+ * Supabase PostgreSQL primary persistence, encrypted Cloudinary backup fallback, and local seed.
  */
 export async function loadRawStore(options?: { forceFresh?: boolean }): Promise<any> {
   const now = Date.now();
   const isVercel = Boolean(process.env.VERCEL);
+  const useSupabasePrimary = isSupabasePrimaryEnabled();
 
   // 1. Serve warm in-memory cache immediately if within TTL and not forceFresh
   if (!options?.forceFresh && memoryCache && now - memoryCacheAt < STORE_CACHE_TTL_MS) {
     return memoryCache;
   }
 
-  // 2. Coalesce simultaneous cloud fetches into one request (unless forceFresh bypasses stale in-flight)
+  // 2. Coalesce simultaneous reads into one request (unless forceFresh bypasses stale in-flight)
   const doRead = async () => {
     const startEpoch = writeEpoch;
-    const cloudRes = await fetchFromCloud();
 
-    // If a write completed while this read was in-flight, return the fresher memoryCache
+    // 2A. Try Supabase PostgreSQL primary when SUPABASE_SERVICE_ROLE_KEY is configured
+    if (useSupabasePrimary) {
+      const sbRes = await fetchFromSupabase();
+      if (writeEpoch !== startEpoch && memoryCache) {
+        return memoryCache;
+      }
+      if (sbRes.found && sbRes.data) {
+        memoryCache = sbRes.data;
+        memoryCacheAt = Date.now();
+        if (!isVercel) {
+          tryWriteToDisk(sbRes.data);
+        }
+        return sbRes.data;
+      }
+    }
+
+    // 2B. Fallback to Cloudinary encrypted snapshot
+    const cloudRes = await fetchFromCloudinary();
     if (writeEpoch !== startEpoch && memoryCache) {
       return memoryCache;
     }
@@ -187,26 +403,38 @@ export async function loadRawStore(options?: { forceFresh?: boolean }): Promise<
       if (!isVercel) {
         tryWriteToDisk(cloudRes.data);
       }
+
+      // If Supabase primary is configured but empty, auto-seed it once from Cloudinary snapshot
+      if (useSupabasePrimary && !hasSeededPrimary) {
+        hasSeededPrimary = true;
+        writeToSupabase(cloudRes.data).catch((e) => {
+          hasSeededPrimary = false;
+          console.error('Supabase initial auto-seed warning:', e?.message || e);
+        });
+      }
+
       return cloudRes.data;
     }
 
-    // If cloud returned 404 (not seeded yet) or temporarily failed:
-    // Prefer warm memoryCache if available; otherwise read bundled data/store.json
+    // 2C. Prefer warm memoryCache if external stores temporarily failed
     if (memoryCache) {
       return memoryCache;
     }
 
+    // 2D. Final fallback: bundled data/store.json
     const diskData = readSeedFromDisk();
     if (diskData) {
       memoryCache = diskData;
       memoryCacheAt = Date.now();
 
-      // Seed cloud store automatically once on first cold boot if not yet created
-      if (!hasSeededCloud) {
-        hasSeededCloud = true;
-        uploadToCloud(diskData).catch((e) => {
-          hasSeededCloud = false;
-          console.error('Initial cloud store seed warning:', e?.message || e);
+      if (!hasSeededPrimary) {
+        hasSeededPrimary = true;
+        const seedPromise = useSupabasePrimary
+          ? writeToSupabase(diskData)
+          : uploadToCloudinary(diskData);
+        seedPromise.catch((e) => {
+          hasSeededPrimary = false;
+          console.error('Initial cloud seed warning:', e?.message || e);
         });
       }
 
@@ -230,25 +458,46 @@ export async function loadRawStore(options?: { forceFresh?: boolean }): Promise<
 }
 
 /**
- * Persists store mutations atomically to memory, local disk (when writable),
- * and encrypted cloud storage (mandatory on read-only serverless hosts like Vercel).
+ * Persists store mutations atomically to Supabase PostgreSQL (primary when configured),
+ * encrypted Cloudinary backup mirror, local disk (when writable), and warm memory cache.
  */
 export async function persistRawStore(data: any): Promise<void> {
   const isVercel = Boolean(process.env.VERCEL);
+  const useSupabasePrimary = isSupabasePrimaryEnabled();
 
   // 1. Update local disk if writable (succeeds locally / VPS, returns false on Vercel)
   const diskOk = tryWriteToDisk(data);
 
-  // 2. Persist encrypted gzipped snapshot to Cloudinary so ALL Vercel instances see edits immediately
-  try {
-    await uploadToCloud(data);
-  } catch (err: any) {
-    console.error('Cloud store persist error:', err?.message || err);
-    // On read-only serverless environments (Vercel), cloud persistence MUST succeed
-    if (isVercel || !diskOk) {
+  // 2. Primary persistence: Supabase PostgreSQL when secret key is configured
+  if (useSupabasePrimary) {
+    try {
+      await writeToSupabase(data);
+    } catch (err: any) {
+      console.error('Supabase persist error:', err?.message || err);
+      // Try Cloudinary backup so user data is never lost; throw if on Vercel and Supabase fails
+      try {
+        await uploadToCloudinary(data);
+      } catch {}
       throw new Error(
-        `Failed to save changes to persistent storage: ${err?.message || 'Storage unreachable'}`
+        `Failed to save changes to Supabase database: ${err?.message || 'Database unreachable'}`
       );
+    }
+
+    // Mirror encrypted backup snapshot to Cloudinary in parallel/best-effort
+    uploadToCloudinary(data).catch((err) => {
+      console.error('Cloudinary backup mirror warning:', err?.message || err);
+    });
+  } else {
+    // Fallback primary mode when SUPABASE_SERVICE_ROLE_KEY is not yet configured in environment
+    try {
+      await uploadToCloudinary(data);
+    } catch (err: any) {
+      console.error('Cloud store persist error:', err?.message || err);
+      if (isVercel || !diskOk) {
+        throw new Error(
+          `Failed to save changes to persistent storage: ${err?.message || 'Storage unreachable'}`
+        );
+      }
     }
   }
 

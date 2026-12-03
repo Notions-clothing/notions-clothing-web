@@ -60,9 +60,6 @@ CREATE TABLE IF NOT EXISTS public.products (
     product_mode VARCHAR(20) DEFAULT 'normal', -- 'normal' or 'variant'
     stock INT DEFAULT 0, -- Common stock quantity for normal product mode
     sizes JSONB DEFAULT '[]'::jsonb, -- Category-based size names for normal product mode
-    product_mode VARCHAR(20) DEFAULT 'normal', -- 'normal' or 'variant'
-    stock INT DEFAULT 0, -- Common stock quantity for normal product mode
-    sizes JSONB DEFAULT '[]'::jsonb, -- Category-based size names for normal product mode
     colors JSONB DEFAULT '[]'::jsonb, -- color variants with stock & images
     seo_title VARCHAR(255),
     seo_description TEXT,

@@ -197,6 +197,15 @@ export default function AdminDashboardPage() {
   const [savingProduct, setSavingProduct] = useState(false);
   const [freeShippingInput, setFreeShippingInput] = useState<string>('1999');
   const [flatShippingInput, setFlatShippingInput] = useState<string>('99');
+  const [storageStatus, setStorageStatus] = useState<{
+    provider: 'supabase' | 'cloudinary_backup';
+    supabaseConfigured: boolean;
+    supabaseProjectRef: string;
+  }>({
+    provider: 'supabase',
+    supabaseConfigured: true,
+    supabaseProjectRef: 'vvwizaunsdtnkocwjgwi',
+  });
 
   // Toast Notifications
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -305,6 +314,9 @@ export default function AdminDashboardPage() {
           if (data.settings.flat_shipping_rate !== undefined) {
             setFlatShippingInput(String(data.settings.flat_shipping_rate));
           }
+        }
+        if (data.storage) {
+          setStorageStatus(data.storage);
         }
         setInitialLoaded(true);
         return;
@@ -3078,13 +3090,27 @@ export default function AdminDashboardPage() {
                     </h3>
 
                     <div className="space-y-3 text-xs">
-                      <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
+                      <div
+                        className={`p-3.5 rounded-xl border flex items-center justify-between ${
+                          storageStatus.supabaseConfigured
+                            ? 'bg-emerald-50 border-emerald-200'
+                            : 'bg-amber-50 border-amber-200'
+                        }`}
+                      >
                         <div>
-                          <p className="font-bold text-gray-900">Encrypted Cloud Store</p>
-                          <p className="text-gray-600 mt-0.5">AES-256 live catalog persistence</p>
+                          <p className="font-bold text-gray-900">Supabase PostgreSQL</p>
+                          <p className="text-gray-600 mt-0.5">
+                            {storageStatus.supabaseConfigured
+                              ? `${storageStatus.supabaseProjectRef} • Primary DB + Backup`
+                              : 'Using Cloud Backup (set SUPABASE_SERVICE_ROLE_KEY)'}
+                          </p>
                         </div>
-                        <span className="px-2.5 py-1 rounded-full bg-emerald-600 text-white font-bold text-[10px]">
-                          CONNECTED
+                        <span
+                          className={`px-2.5 py-1 rounded-full text-white font-bold text-[10px] shrink-0 ${
+                            storageStatus.supabaseConfigured ? 'bg-emerald-600' : 'bg-amber-600'
+                          }`}
+                        >
+                          {storageStatus.supabaseConfigured ? 'CONNECTED' : 'BACKUP MODE'}
                         </span>
                       </div>
 

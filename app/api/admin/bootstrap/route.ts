@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAdminBootstrapData } from '@/lib/db';
+import { getStorageBackendStatus } from '@/lib/cloud-store';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,7 +21,10 @@ export async function GET(req: NextRequest) {
     }
 
     const data = await getAdminBootstrapData({ forceFresh: true });
-    return NextResponse.json(data, { headers: NO_CACHE_HEADERS });
+    return NextResponse.json(
+      { ...data, storage: getStorageBackendStatus() },
+      { headers: NO_CACHE_HEADERS }
+    );
   } catch (err: any) {
     console.error('Admin bootstrap error:', err);
     return NextResponse.json(
