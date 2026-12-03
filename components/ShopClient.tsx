@@ -59,23 +59,27 @@ export default function ShopClient({ initialProducts, categories }: ShopClientPr
     if (cat) setSelectedCategory(cat);
   }, [searchParams]);
 
-  // Main categories (parent_id is null)
+  // Main categories (parent_id is null), sorted by Admin sort_order
   const mainCategories = useMemo(() => {
-    return (categories || []).filter((c) => c.is_published !== false && !c.parent_id);
+    return [...(categories || [])]
+      .filter((c) => c.is_published !== false && !c.parent_id)
+      .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
   }, [categories]);
 
-  // Subcategories belonging to the selected category (or all if "all")
+  // Subcategories belonging to the selected category (or all if "all"), sorted by Admin sort_order
   const subcategoriesForSelected = useMemo(() => {
     if (selectedCategory === 'all') {
-      return (categories || []).filter((c) => c.is_published !== false && Boolean(c.parent_id));
+      return [...(categories || [])]
+        .filter((c) => c.is_published !== false && Boolean(c.parent_id))
+        .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
     }
     const parentCat = categories.find(
       (c) => c.slug === selectedCategory || c.id === selectedCategory
     );
     if (!parentCat) return [];
-    return (categories || []).filter(
-      (c) => c.is_published !== false && c.parent_id === parentCat.id
-    );
+    return [...(categories || [])]
+      .filter((c) => c.is_published !== false && c.parent_id === parentCat.id)
+      .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
   }, [categories, selectedCategory]);
 
   // Price Tiers

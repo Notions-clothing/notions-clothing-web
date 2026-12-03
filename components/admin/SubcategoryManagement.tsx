@@ -34,7 +34,9 @@ export default function SubcategoryManagement({
   // Identify main parent categories vs subcategories
   const isSubcategory = (c: Category) =>
     Boolean(c.parent_id && categories.some((parent) => parent.id === c.parent_id && parent.id !== c.id));
-  const mainCategories = categories.filter((c) => !isSubcategory(c));
+  const mainCategories = [...categories]
+    .filter((c) => !isSubcategory(c))
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 
   // Filter state
   const [selectedParentId, setSelectedParentId] = useState<string>('all');
@@ -44,6 +46,7 @@ export default function SubcategoryManagement({
   // Modal state
   const [showModal, setShowModal] = useState(false);
   const [editingSubcategory, setEditingSubcategory] = useState<Partial<Category> | null>(null);
+  const [sortOrderInput, setSortOrderInput] = useState<string>('1');
   const [uploadingImage, setUploadingImage] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -58,8 +61,10 @@ export default function SubcategoryManagement({
     isDeleting: false,
   });
 
-  // All subcategories (categories belonging to an existing parent category)
-  const allSubcategories = categories.filter((c) => isSubcategory(c));
+  // All subcategories (categories belonging to an existing parent category), sorted by sort_order
+  const allSubcategories = [...categories]
+    .filter((c) => isSubcategory(c))
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 
   // Filtered subcategories
   const filteredSubcategories = allSubcategories.filter((sub) => {
@@ -79,6 +84,7 @@ export default function SubcategoryManagement({
   const handleOpenAdd = () => {
     const defaultParentId =
       selectedParentId !== 'all' ? selectedParentId : mainCategories[0]?.id || '';
+    const nextOrder = allSubcategories.length + 1;
 
     setEditingSubcategory({
       name: '',
@@ -86,14 +92,16 @@ export default function SubcategoryManagement({
       parent_id: defaultParentId,
       description: '',
       image_url: '',
-      sort_order: allSubcategories.length + 1,
+      sort_order: nextOrder,
       is_published: true,
     });
+    setSortOrderInput(String(nextOrder));
     setShowModal(true);
   };
 
   const handleOpenEdit = (subcat: Category) => {
     setEditingSubcategory({ ...subcat });
+    setSortOrderInput(String(subcat.sort_order ?? 1));
     setShowModal(true);
   };
 
@@ -118,6 +126,11 @@ export default function SubcategoryManagement({
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/(^-|-$)+/g, '');
 
+    const parsedOrder = parseInt(sortOrderInput, 10);
+    const finalSortOrder = Number.isNaN(parsedOrder)
+      ? (editingSubcategory.sort_order ?? 1)
+      : Math.max(0, parsedOrder);
+
     setSaving(true);
     try {
       const res = await fetch('/api/admin/categories', {
@@ -126,6 +139,7 @@ export default function SubcategoryManagement({
         body: JSON.stringify({
           ...editingSubcategory,
           slug,
+          sort_order: finalSortOrder,
         }),
       });
 
@@ -548,14 +562,18 @@ export default function SubcategoryManagement({
                   </label>
                   <input
                     type="number"
-                    min="1"
-                    value={editingSubcategory.sort_order ?? 1}
-                    onChange={(e) =>
-                      setEditingSubcategory({
-                        ...editingSubcategory,
-                        sort_order: parseInt(e.target.value) || 1,
-                      })
-                    }
+                    min="0"
+                    value={sortOrderInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSortOrderInput(val);
+                      if (val !== '' && !Number.isNaN(Number(val))) {
+                        setEditingSubcategory({
+                          ...editingSubcategory,
+                          sort_order: Number(val),
+                        });
+                      }
+                    }}
                     className="w-full px-3 py-2 text-xs sm:text-sm border border-gray-300 rounded-xl focus:border-[#143728] focus:outline-none"
                   />
                 </div>

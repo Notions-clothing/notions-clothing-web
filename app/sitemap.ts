@@ -2,7 +2,7 @@ import type { MetadataRoute } from 'next';
 import { getSiteUrl } from '@/lib/seo';
 import { getProducts, getCategories, getBrands } from '@/lib/db';
 
-export const revalidate = 3600; // Cache sitemap for 1 hour
+export const dynamic = 'force-dynamic';
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const siteUrl = getSiteUrl();

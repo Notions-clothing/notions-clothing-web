@@ -11,18 +11,15 @@ interface ShopByCategoryProps {
 }
 
 export default function ShopByCategory({ categories, title = 'Shop by Subcategory' }: ShopByCategoryProps) {
-  // Filter subcategories (categories belonging to a parent category with parent_id)
-  const subcategories = (categories || []).filter(
-    (c) => c.is_published !== false && Boolean(c.parent_id)
-  );
-
-  // Prioritize subcategories for display; fallback to published categories if no subcategories exist yet
-  const targetCategories = subcategories.length > 0
-    ? subcategories
-    : (categories || []).filter((c) => c.is_published !== false);
-
   const displayItems = useMemo(() => {
-    return targetCategories
+    const subcategories = (categories || []).filter(
+      (c) => c.is_published !== false && Boolean(c.parent_id)
+    );
+    const targetCategories = subcategories.length > 0
+      ? subcategories
+      : (categories || []).filter((c) => c.is_published !== false);
+
+    return [...targetCategories]
       .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99))
       .map((cat) => ({
         slug: cat.slug,
@@ -30,7 +27,7 @@ export default function ShopByCategory({ categories, title = 'Shop by Subcategor
         imgSrc: cat.image_url || '/logo.png',
         isUploadedPhoto: Boolean(cat.image_url && cat.image_url.startsWith('http')),
       }));
-  }, [targetCategories]);
+  }, [categories]);
 
   // One-by-one slide animation state
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -75,11 +72,11 @@ export default function ShopByCategory({ categories, title = 'Shop by Subcategor
 
     const timer = setInterval(() => {
       setIsTransitioning(true);
-      setCurrentIndex((prev) => prev + 1);
+      setCurrentIndex((prev) => (prev >= total ? 1 : prev + 1));
     }, 2800);
 
     return () => clearInterval(timer);
-  }, [total, isPaused, currentIndex]);
+  }, [total, isPaused]);
 
   const handleNext = () => {
     if (!isTransitioning) return;

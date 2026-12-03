@@ -1,12 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { getAllBrandsAdmin, saveBrand, deleteBrand } from '@/lib/db';
+
+export const dynamic = 'force-dynamic';
+
+const NO_CACHE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+};
 
 export async function GET() {
   try {
     const brands = await getAllBrandsAdmin();
-    return NextResponse.json(brands);
+    return NextResponse.json(brands, { headers: NO_CACHE_HEADERS });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: err.message }, { status: 500, headers: NO_CACHE_HEADERS });
   }
 }
 
@@ -19,9 +26,10 @@ export async function POST(request: NextRequest) {
     }
 
     const saved = await saveBrand(data);
-    return NextResponse.json({ success: true, brand: saved });
+    revalidatePath('/', 'layout');
+    return NextResponse.json({ success: true, brand: saved }, { headers: NO_CACHE_HEADERS });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: err.message }, { status: 500, headers: NO_CACHE_HEADERS });
   }
 }
 
@@ -34,8 +42,9 @@ export async function DELETE(request: NextRequest) {
     }
 
     await deleteBrand(id);
-    return NextResponse.json({ success: true });
+    revalidatePath('/', 'layout');
+    return NextResponse.json({ success: true }, { headers: NO_CACHE_HEADERS });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: err.message }, { status: 500, headers: NO_CACHE_HEADERS });
   }
 }

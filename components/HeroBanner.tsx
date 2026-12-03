@@ -12,20 +12,18 @@ interface HeroBannerProps {
 }
 
 export default function HeroBanner({ banners: initialBanners, banner: singleBanner }: HeroBannerProps) {
-  // Normalize banners array
-  const rawBanners = initialBanners && initialBanners.length > 0
-    ? initialBanners
-    : singleBanner
-    ? [singleBanner]
-    : [];
-
-  // Filter published hero banners
-  const filteredBanners = rawBanners.filter(
-    (b) => b.is_published !== false && (b.section === 'hero' || !b.section)
-  );
-
   const banners: Banner[] = useMemo(() => {
-    if (filteredBanners.length > 0) return filteredBanners;
+    const raw = initialBanners && initialBanners.length > 0
+      ? initialBanners
+      : singleBanner
+      ? [singleBanner]
+      : [];
+
+    const filtered = raw.filter(
+      (b) => b.is_published !== false && (b.section === 'hero' || !b.section)
+    );
+
+    if (filtered.length > 0) return filtered;
     return [
       {
         id: 'default-hero',
@@ -41,7 +39,7 @@ export default function HeroBanner({ banners: initialBanners, banner: singleBann
         is_published: true,
       },
     ];
-  }, [filteredBanners]);
+  }, [initialBanners, singleBanner]);
 
   const [currentIndex, setCurrentIndex] = useState(banners.length > 1 ? 1 : 0);
   const [isTransitioning, setIsTransitioning] = useState(true);
@@ -85,11 +83,11 @@ export default function HeroBanner({ banners: initialBanners, banner: singleBann
 
     const timer = setInterval(() => {
       setIsTransitioning(true);
-      setCurrentIndex((prev) => prev + 1);
+      setCurrentIndex((prev) => (prev >= total + 1 ? 1 : prev + 1));
     }, 3500);
 
     return () => clearInterval(timer);
-  }, [total, currentIndex]);
+  }, [total]);
 
   const handlePrev = (e?: React.MouseEvent) => {
     if (e) {

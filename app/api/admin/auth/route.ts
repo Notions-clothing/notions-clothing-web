@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyAdminPassword } from '@/lib/db';
 
+export const dynamic = 'force-dynamic';
+
 const COOKIE_NAME = 'notions_admin_auth';
+const NO_CACHE = { 'Cache-Control': 'no-store, no-cache, must-revalidate' };
 
 export async function POST(req: NextRequest) {
   try {
@@ -37,7 +40,7 @@ export async function GET(req: NextRequest) {
   const authCookie = req.cookies.get(COOKIE_NAME);
   const isAuthenticated = authCookie?.value === 'authenticated';
 
-  return NextResponse.json({ authenticated: isAuthenticated });
+  return NextResponse.json({ authenticated: isAuthenticated }, { headers: NO_CACHE });
 }
 
 export async function DELETE() {

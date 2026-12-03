@@ -2,13 +2,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getOrdersAdmin, saveOrder, deleteOrder } from '@/lib/db';
 import { sendOrderStatusEmail } from '@/lib/email';
 import { Order } from '@/types/database';
-import { createClient } from '@/utils/supabase/server';
-import { cookies } from 'next/headers';
+
+export const dynamic = 'force-dynamic';
+
+const NO_CACHE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+};
 
 /**
  * Validates whether the incoming request is from an authorized administrator.
- * Reuses both the existing HTTP-only admin cookie and Supabase session auth.
- * Returns { authorized: true } or appropriate 401/403 status and message.
+ * Checks HTTP-only admin cookie immediately without slow external auth calls.
  */
 async function checkAdminAuthorization(
   req: NextRequest
@@ -19,34 +22,7 @@ async function checkAdminAuthorization(
     return { authorized: true };
   }
 
-  // 2. Check Supabase authenticated session
-  try {
-    const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (user) {
-      const adminEmail = (process.env.ADMIN_EMAIL || 'admin@notionsclothing.com').toLowerCase();
-      const userRole = user.app_metadata?.role || user.user_metadata?.role;
-      const isAdmin = userRole === 'admin' || user.email?.toLowerCase() === adminEmail;
-
-      if (isAdmin) {
-        return { authorized: true };
-      }
-      // Authenticated, but lacking administrator role
-      return {
-        authorized: false,
-        status: 403,
-        error: 'Forbidden: Administrative privileges required',
-      };
-    }
-  } catch {
-    // Non-blocking fallback to customer session check
-  }
-
-  // 3. Check customer session cookie (authenticated non-admin)
+  // 2. Check customer session cookie (authenticated non-admin)
   const customerSession = req.cookies.get('notions_customer_session');
   if (customerSession?.value) {
     try {
@@ -63,7 +39,7 @@ async function checkAdminAuthorization(
     }
   }
 
-  // 4. Anonymous / Unauthenticated
+  // 3. Anonymous / Unauthenticated
   return {
     authorized: false,
     status: 401,
@@ -74,11 +50,11 @@ async function checkAdminAuthorization(
 export async function GET(req: NextRequest) {
   const auth = await checkAdminAuthorization(req);
   if (!auth.authorized) {
-    return NextResponse.json({ error: auth.error }, { status: auth.status || 401 });
+    return NextResponse.json({ error: auth.error }, { status: auth.status || 401, headers: NO_CACHE_HEADERS });
   }
 
   const orders = await getOrdersAdmin();
-  return NextResponse.json(orders);
+  return NextResponse.json(orders, { headers: NO_CACHE_HEADERS });
 }
 
 const VALID_ORDER_STATUSES = ['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled'];

@@ -9,7 +9,7 @@ import { ModernEssentialsCard, PromoBannersRow } from '@/components/EditorialSho
 import BrandShowcaseSection from '@/components/BrandShowcaseSection';
 import AllProductsSection from '@/components/AllProductsSection';
 import Footer from '@/components/Footer';
-import { getCategories, getProducts, getBanners, getBrandShowcase } from '@/lib/db';
+import { getHomepageData } from '@/lib/db';
 import { buildPageMetadata } from '@/lib/seo';
 
 export const revalidate = 0; // Ensure fresh data on every visit
@@ -30,10 +30,7 @@ export const metadata: Metadata = buildPageMetadata({
 });
 
 export default async function HomePage() {
-  const categories = await getCategories();
-  const products = await getProducts();
-  const banners = await getBanners();
-  const brandShowcase = await getBrandShowcase();
+  const { categories, products, banners, brandShowcase } = await getHomepageData();
 
   const heroBanners = banners.filter((b) => b.section === 'hero');
   const essentialsBanner = banners.find((b) => b.section === 'essentials');

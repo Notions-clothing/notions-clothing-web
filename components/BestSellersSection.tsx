@@ -18,8 +18,9 @@ export default function BestSellersSection({ initialProducts, categories }: Best
   // Dynamically include any custom DB categories not already covered by defaultTabs
   const tabs = useMemo(() => {
     if (!categories || categories.length === 0) return defaultTabs;
-    const extraCats = categories
+    const extraCats = [...categories]
       .filter((c) => c.is_published !== false && !c.parent_id)
+      .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99))
       .map((c) => c.name)
       .filter(
         (name) =>

@@ -103,7 +103,9 @@ export default function AdminDashboardPage() {
     whatsapp_number: '+919876543210',
   });
   const [loading, setLoading] = useState(true);
+  const [initialLoaded, setInitialLoaded] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [savingCategory, setSavingCategory] = useState(false);
 
   // Toast Notifications
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -137,10 +139,10 @@ export default function AdminDashboardPage() {
   const [uploadingImage, setUploadingImage] = useState(false);
   const [customImageUrl, setCustomImageUrl] = useState('');
 
-  // Category Filters & Modal State
-  const [categoryGroupFilter, setCategoryGroupFilter] = useState<'all' | 'homepage' | 'root' | 'cat-men' | 'cat-footwear' | 'cat-accessories'>('all');
+  // Category Modal State
   const [showCategoryModal, setShowCategoryModal] = useState(false);
   const [editingCategory, setEditingCategory] = useState<Partial<Category> | null>(null);
+  const [categorySortOrderInput, setCategorySortOrderInput] = useState<string>('1');
 
   // Banner Modal State
   const [editingBanner, setEditingBanner] = useState<Partial<Banner> | null>(null);
@@ -184,35 +186,84 @@ export default function AdminDashboardPage() {
     setTimeout(() => setNotice(null), 3500);
   };
 
-  const loadData = async () => {
+  const loadData = async (retryOnFailure?: boolean | unknown) => {
+    const shouldRetry = typeof retryOnFailure === 'boolean' ? retryOnFailure : true;
     setLoading(true);
     try {
-      const [prodRes, catRes, banRes, ordRes, setRes, colRes, sizeRes, brandRes] = await Promise.all([
-        fetch('/api/admin/products'),
-        fetch('/api/admin/categories'),
-        fetch('/api/admin/banners'),
-        fetch('/api/admin/orders'),
-        fetch('/api/admin/settings'),
-        fetch('/api/admin/colors'),
-        fetch('/api/admin/sizes'),
-        fetch('/api/admin/brands'),
+      // Single consolidated fast request avoids 8 simultaneous serverless cold starts
+      const bootRes = await fetch('/api/admin/bootstrap', { cache: 'no-store' });
+
+      if (bootRes.status === 401) {
+        setIsAuthenticated(false);
+        return;
+      }
+
+      if (bootRes.ok) {
+        const data = await bootRes.json();
+        if (Array.isArray(data.products)) setProducts(data.products);
+        if (Array.isArray(data.categories)) setCategories(data.categories);
+        if (Array.isArray(data.banners)) setBanners(data.banners);
+        if (Array.isArray(data.orders)) setOrders(data.orders);
+        if (Array.isArray(data.colors)) setColors(data.colors);
+        if (Array.isArray(data.sizes)) setSizes(data.sizes);
+        if (Array.isArray(data.brands)) setBrands(data.brands);
+        if (data.settings && Object.keys(data.settings).length > 0) {
+          setSettings((prev) => ({ ...prev, ...data.settings }));
+        }
+        setInitialLoaded(true);
+        return;
+      }
+
+      // Safe per-endpoint fallback using Promise.allSettled so one failure never zeroes all tabs
+      const results = await Promise.allSettled([
+        fetch('/api/admin/products', { cache: 'no-store' }),
+        fetch('/api/admin/categories', { cache: 'no-store' }),
+        fetch('/api/admin/banners', { cache: 'no-store' }),
+        fetch('/api/admin/orders', { cache: 'no-store' }),
+        fetch('/api/admin/settings', { cache: 'no-store' }),
+        fetch('/api/admin/colors', { cache: 'no-store' }),
+        fetch('/api/admin/sizes', { cache: 'no-store' }),
+        fetch('/api/admin/brands', { cache: 'no-store' }),
       ]);
 
-      if (prodRes.ok) setProducts(await prodRes.json());
-      if (catRes.ok) setCategories(await catRes.json());
-      if (banRes.ok) setBanners(await banRes.json());
-      if (ordRes.ok) setOrders(await ordRes.json());
-      if (colRes.ok) setColors(await colRes.json());
-      if (sizeRes?.ok) setSizes(await sizeRes.json());
-      if (brandRes?.ok) setBrands(await brandRes.json());
-      if (setRes.ok) {
-        const loadedSettings = await setRes.json();
-        if (loadedSettings && Object.keys(loadedSettings).length > 0) {
-          setSettings((prev) => ({ ...prev, ...loadedSettings }));
+      const readJson = async (idx: number) => {
+        const r = results[idx];
+        if (r.status === 'fulfilled' && r.value.ok) {
+          return r.value.json();
         }
+        return null;
+      };
+
+      const [prods, cats, bans, ords, sets, cols, szs, brnds] = await Promise.all([
+        readJson(0),
+        readJson(1),
+        readJson(2),
+        readJson(3),
+        readJson(4),
+        readJson(5),
+        readJson(6),
+        readJson(7),
+      ]);
+
+      if (Array.isArray(prods)) setProducts(prods);
+      if (Array.isArray(cats)) setCategories(cats);
+      if (Array.isArray(bans)) setBanners(bans);
+      if (Array.isArray(ords)) setOrders(ords);
+      if (Array.isArray(cols)) setColors(cols);
+      if (Array.isArray(szs)) setSizes(szs);
+      if (Array.isArray(brnds)) setBrands(brnds);
+      if (sets && Object.keys(sets).length > 0) {
+        setSettings((prev) => ({ ...prev, ...sets }));
       }
+      setInitialLoaded(true);
     } catch (e: any) {
-      showNotification('Failed to load store data', 'error');
+      if (shouldRetry) {
+        setTimeout(() => {
+          loadData(false);
+        }, 600);
+        return;
+      }
+      showNotification('Failed to load store data. Click Refresh Data to retry.', 'error');
     } finally {
       setLoading(false);
     }
@@ -440,23 +491,50 @@ export default function AdminDashboardPage() {
   // ----------------------------------------------------
   const handleSaveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingCategory) return;
+    if (!editingCategory || savingCategory) return;
 
+    const parsedOrder = parseInt(categorySortOrderInput, 10);
+    const finalSortOrder = Number.isNaN(parsedOrder)
+      ? (editingCategory.sort_order ?? categories.length + 1)
+      : Math.max(0, parsedOrder);
+
+    const payload = {
+      ...editingCategory,
+      sort_order: finalSortOrder,
+      parent_id: editingCategory.parent_id || null,
+    };
+
+    setSavingCategory(true);
     try {
       const res = await fetch('/api/admin/categories', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...editingCategory, parent_id: editingCategory.parent_id || null }),
+        body: JSON.stringify(payload),
       });
 
-      if (res.ok) {
-        showNotification('Category saved successfully!');
-        setShowCategoryModal(false);
-        setEditingCategory(null);
-        loadData();
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to save category');
       }
+
+      if (data.category) {
+        setCategories((prev) => {
+          const exists = prev.some((c) => c.id === data.category.id);
+          const next = exists
+            ? prev.map((c) => (c.id === data.category.id ? data.category : c))
+            : [...prev, data.category];
+          return [...next].sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
+        });
+      }
+
+      showNotification('Category saved successfully!');
+      setShowCategoryModal(false);
+      setEditingCategory(null);
+      loadData();
     } catch (err: any) {
-      showNotification('Failed to save category', 'error');
+      showNotification(err?.message || 'Failed to save category', 'error');
+    } finally {
+      setSavingCategory(false);
     }
   };
 
@@ -464,11 +542,14 @@ export default function AdminDashboardPage() {
     try {
       const updated = { ...cat, is_published: !cat.is_published };
       setCategories((prev) => prev.map((c) => (c.id === cat.id ? updated : c)));
-      await fetch('/api/admin/categories', {
+      const res = await fetch('/api/admin/categories', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updated),
       });
+      if (!res.ok) {
+        throw new Error('Failed to update category');
+      }
       showNotification(`Category "${cat.name}" ${updated.is_published ? 'published' : 'hidden'}`);
     } catch (e) {
       showNotification('Failed to update category', 'error');
@@ -755,26 +836,9 @@ export default function AdminDashboardPage() {
     return matchesSearch && matchesCategory && matchesStatus;
   });
 
-  const homepageSlugs = [
-    'men-shirts',
-    'men-jeans',
-    'men-trousers',
-    'men-t-shirts',
-    'men-shorts',
-    'men-jackets',
-    'men-dhothis',
-    'men-kurta',
-    'footwear',
-    'accessories',
-  ];
-
   const filteredCategories = [...categories]
     .filter((c) => !c.parent_id)
-    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99))
-    .filter((c) => {
-      if (categoryGroupFilter === 'homepage') return homepageSlugs.includes(c.slug);
-      return true;
-    });
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 
   const filteredOrders = orders.filter((o) => {
     const matchesStatus = orderStatusFilter === 'all' || o.status === orderStatusFilter;
@@ -1234,7 +1298,7 @@ export default function AdminDashboardPage() {
                       isActive ? 'bg-white/20 text-white' : 'bg-gray-100 text-gray-600'
                     }`}
                   >
-                    {item.badge}
+                    {!initialLoaded && loading ? '…' : item.badge}
                   </span>
                 )}
               </button>
@@ -1310,7 +1374,7 @@ export default function AdminDashboardPage() {
             <span>Product</span>
           </button>
           <button
-            onClick={loadData}
+            onClick={() => loadData()}
             className="p-2 rounded-lg text-gray-600 hover:bg-gray-100"
             title="Refresh"
           >
@@ -1434,7 +1498,7 @@ export default function AdminDashboardPage() {
 
           <div className="flex items-center gap-3">
             <button
-              onClick={loadData}
+              onClick={() => loadData()}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -1520,7 +1584,7 @@ export default function AdminDashboardPage() {
                     </div>
                   </div>
                   <p className="text-2xl sm:text-3xl font-bold text-gray-900">
-                    ₹{totalRevenue.toLocaleString('en-IN')}
+                    {!initialLoaded && loading ? '…' : `₹${totalRevenue.toLocaleString('en-IN')}`}
                   </p>
                   <p className="text-xs text-gray-500 mt-1">
                     From {orders.filter((o) => o.payment_status === 'paid').length} paid orders
@@ -1537,7 +1601,9 @@ export default function AdminDashboardPage() {
                       <ShoppingBag className="w-4 h-4" />
                     </div>
                   </div>
-                  <p className="text-2xl sm:text-3xl font-bold text-gray-900">{orders.length}</p>
+                  <p className="text-2xl sm:text-3xl font-bold text-gray-900">
+                    {!initialLoaded && loading ? '…' : orders.length}
+                  </p>
                   <p className="text-xs text-gray-500 mt-1">
                     {pendingOrdersCount} awaiting fulfillment
                   </p>
@@ -1553,7 +1619,9 @@ export default function AdminDashboardPage() {
                       <Package className="w-4 h-4" />
                     </div>
                   </div>
-                  <p className="text-2xl sm:text-3xl font-bold text-gray-900">{products.length}</p>
+                  <p className="text-2xl sm:text-3xl font-bold text-gray-900">
+                    {!initialLoaded && loading ? '…' : products.length}
+                  </p>
                   <p className="text-xs text-gray-500 mt-1">
                     {products.filter((p) => p.is_published).length} active on store
                   </p>
@@ -1569,7 +1637,9 @@ export default function AdminDashboardPage() {
                       <Layers className="w-4 h-4" />
                     </div>
                   </div>
-                  <p className="text-2xl sm:text-3xl font-bold text-gray-900">{categories.length}</p>
+                  <p className="text-2xl sm:text-3xl font-bold text-gray-900">
+                    {!initialLoaded && loading ? '…' : categories.length}
+                  </p>
                   <p className="text-xs text-gray-500 mt-1">
                     {categories.filter((c) => c.is_published).length} published categories
                   </p>
@@ -1593,14 +1663,16 @@ export default function AdminDashboardPage() {
 
                 <button
                   onClick={() => {
+                    const nextOrder = categories.filter((c) => !c.parent_id).length + 1;
                     setEditingCategory({
                       name: '',
                       slug: '',
                       parent_id: null,
                       description: '',
-                      sort_order: categories.length + 1,
+                      sort_order: nextOrder,
                       is_published: true,
                     });
+                    setCategorySortOrderInput(String(nextOrder));
                     setShowCategoryModal(true);
                   }}
                   className="p-4 bg-white hover:bg-gray-50 rounded-2xl border border-gray-200 flex items-center gap-3.5 text-left transition shadow-2xs cursor-pointer"
@@ -2079,14 +2151,16 @@ export default function AdminDashboardPage() {
                 </div>
                 <button
                   onClick={() => {
+                    const nextOrder = categories.filter((c) => !c.parent_id).length + 1;
                     setEditingCategory({
                       name: '',
                       slug: '',
                       parent_id: null,
                       description: '',
-                      sort_order: categories.length + 1,
+                      sort_order: nextOrder,
                       is_published: true,
                     });
+                    setCategorySortOrderInput(String(nextOrder));
                     setShowCategoryModal(true);
                   }}
                   className="px-4 py-2.5 bg-[#143728] hover:bg-[#0d261b] text-white text-xs sm:text-sm font-semibold rounded-xl shadow-xs flex items-center justify-center gap-2 transition cursor-pointer"
@@ -2096,41 +2170,14 @@ export default function AdminDashboardPage() {
                 </button>
               </div>
 
-              {/* Group Filter Pills */}
-              <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                {[
-                  { id: 'all', label: 'All Main Categories' },
-                  { id: 'homepage', label: 'Homepage Row (10)' },
-                ].map((grp) => (
-                  <button
-                    key={grp.id}
-                    onClick={() => setCategoryGroupFilter(grp.id as any)}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
-                      categoryGroupFilter === grp.id
-                        ? 'bg-[#143728] text-white'
-                        : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-100'
-                    }`}
-                  >
-                    {grp.label}
-                  </button>
-                ))}
-              </div>
-
               {/* Category Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
                 {filteredCategories.map((c) => {
-                  const parentCat = categories.find((p) => p.id === c.parent_id);
-                  const hpIndex = homepageSlugs.indexOf(c.slug);
-                  const isHomepageCard = hpIndex !== -1;
                   const isUploadedImg = Boolean(c.image_url && c.image_url.startsWith('http'));
                   return (
                     <div
                       key={c.id}
-                      className={`bg-white rounded-2xl border p-4 flex flex-col justify-between transition shadow-2xs ${
-                        isHomepageCard
-                          ? 'border-[#143728]/30 hover:border-[#143728]'
-                          : 'border-gray-200 hover:border-gray-300'
-                      }`}
+                      className="bg-white rounded-2xl border border-gray-200 hover:border-[#143728]/50 p-4 flex flex-col justify-between transition shadow-2xs"
                     >
                       <div>
                         <div className="flex items-start justify-between gap-3 mb-3">
@@ -2154,11 +2201,9 @@ export default function AdminDashboardPage() {
                             >
                               {c.is_published ? 'Active' : 'Hidden'}
                             </button>
-                            {isHomepageCard && (
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-[#143728] text-white">
-                                Homepage #{hpIndex + 1}
-                              </span>
-                            )}
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-gray-100 text-gray-700">
+                              Order: #{c.sort_order ?? 1}
+                            </span>
                           </div>
                         </div>
 
@@ -2169,14 +2214,14 @@ export default function AdminDashboardPage() {
                           <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-gray-100 text-gray-600">
                             Main Department
                           </span>
-                          <span className="text-[11px] text-gray-500 font-semibold">Order: #{c.sort_order}</span>
                         </div>
                       </div>
 
                       <div className="flex items-center justify-between gap-2 mt-4 pt-3 border-t border-gray-100">
                         <button
                           onClick={() => {
-                            setEditingCategory(c);
+                            setEditingCategory({ ...c });
+                            setCategorySortOrderInput(String(c.sort_order ?? 1));
                             setShowCategoryModal(true);
                           }}
                           className="flex-1 py-1.5 px-3 bg-gray-100 hover:bg-[#143728] hover:text-white text-gray-800 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
@@ -4300,13 +4345,18 @@ export default function AdminDashboardPage() {
                   <label className="block font-semibold text-gray-700 mb-1">Sort Order</label>
                   <input
                     type="number"
-                    value={editingCategory.sort_order ?? 1}
-                    onChange={(e) =>
-                      setEditingCategory({
-                        ...editingCategory,
-                        sort_order: Number(e.target.value),
-                      })
-                    }
+                    min="0"
+                    value={categorySortOrderInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCategorySortOrderInput(val);
+                      if (val !== '' && !Number.isNaN(Number(val))) {
+                        setEditingCategory({
+                          ...editingCategory,
+                          sort_order: Number(val),
+                        });
+                      }
+                    }}
                     className="w-full px-3 py-2 text-sm border border-gray-300 rounded-xl"
                   />
                 </div>
@@ -4387,9 +4437,10 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-[#143728] text-white font-semibold"
+                  disabled={savingCategory || uploadingImage}
+                  className="px-5 py-2 rounded-xl bg-[#143728] hover:bg-[#0d261b] text-white font-semibold cursor-pointer disabled:opacity-60"
                 >
-                  Save Category
+                  {savingCategory ? 'Saving...' : 'Save Category'}
                 </button>
               </div>
             </form>

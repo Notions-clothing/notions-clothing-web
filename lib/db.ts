@@ -1,7 +1,5 @@
-import fs from 'fs';
-import path from 'path';
 import crypto from 'crypto';
-import { createClient } from '@supabase/supabase-js';
+import { loadRawStore, persistRawStore } from './cloud-store';
 import {
   Brand,
   Category,
@@ -22,19 +20,8 @@ import {
   PasswordResetOtp,
 } from '@/types/database';
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-const supabaseKey =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-  '';
-
-const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
-
-const storeFilePath = path.join(process.cwd(), 'data', 'store.json');
-
 // ====================================================
-// CONCURRENCY MUTEX FOR ATOMIC INVENTORY & RESERVATIONS
+// CONCURRENCY MUTEX FOR ATOMIC INVENTORY & MUTATIONS
 // ====================================================
 class AsyncLock {
   private queue: Promise<void> = Promise.resolve();
@@ -75,74 +62,127 @@ export const defaultBrandShowcase: BrandShowcase = {
   category_slug: '',
 };
 
-function readLocalStore() {
-  try {
-    if (fs.existsSync(storeFilePath)) {
-      const content = fs.readFileSync(storeFilePath, 'utf8');
-      const parsed = JSON.parse(content);
-      return {
-        categories: parsed.categories || [],
-        sizes: parsed.sizes || [],
-        products: parsed.products || [],
-        brands: parsed.brands || [],
-        banners: parsed.banners || [],
-        colors: parsed.colors || [],
-        settings: parsed.settings || {},
-        brand_showcase: parsed.brand_showcase || defaultBrandShowcase,
-        orders: parsed.orders || [],
-        stock_reservations: parsed.stock_reservations || [],
-        customers: parsed.customers || [],
-        customer_addresses: parsed.customer_addresses || [],
-        password_reset_otps: parsed.password_reset_otps || [],
-      };
-    }
-  } catch (err) {
-    console.error('Error reading local store:', err);
-  }
+interface NormalizedStore {
+  categories: Category[];
+  sizes: CategorySize[];
+  products: Product[];
+  brands: Brand[];
+  banners: Banner[];
+  colors: ProductColor[];
+  settings: any;
+  brand_showcase: BrandShowcase;
+  orders: Order[];
+  stock_reservations: StockReservation[];
+  customers: Customer[];
+  customer_addresses: CustomerAddress[];
+  password_reset_otps: PasswordResetOtp[];
+}
+
+function normalizeStoreShape(parsed: any): NormalizedStore {
   return {
-    categories: [],
-    sizes: [],
-    products: [],
-    brands: [],
-    banners: [],
-    colors: [],
-    settings: {},
-    brand_showcase: defaultBrandShowcase,
-    orders: [],
-    stock_reservations: [],
-    customers: [],
-    customer_addresses: [],
-    password_reset_otps: [],
+    categories: Array.isArray(parsed?.categories) ? parsed.categories : [],
+    sizes: Array.isArray(parsed?.sizes) ? parsed.sizes : [],
+    products: Array.isArray(parsed?.products) ? parsed.products : [],
+    brands: Array.isArray(parsed?.brands) ? parsed.brands : [],
+    banners: Array.isArray(parsed?.banners) ? parsed.banners : [],
+    colors: Array.isArray(parsed?.colors) ? parsed.colors : [],
+    settings: parsed?.settings && typeof parsed.settings === 'object' ? parsed.settings : {},
+    brand_showcase: parsed?.brand_showcase || defaultBrandShowcase,
+    orders: Array.isArray(parsed?.orders) ? parsed.orders : [],
+    stock_reservations: Array.isArray(parsed?.stock_reservations) ? parsed.stock_reservations : [],
+    customers: Array.isArray(parsed?.customers) ? parsed.customers : [],
+    customer_addresses: Array.isArray(parsed?.customer_addresses) ? parsed.customer_addresses : [],
+    password_reset_otps: Array.isArray(parsed?.password_reset_otps) ? parsed.password_reset_otps : [],
   };
 }
 
-function writeLocalStore(data: any) {
-  try {
-    const tmpPath = `${storeFilePath}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-    fs.renameSync(tmpPath, storeFilePath);
-  } catch (err) {
-    try {
-      fs.writeFileSync(storeFilePath, JSON.stringify(data, null, 2), 'utf8');
-    } catch (e) {
-      console.error('Error writing local store:', e);
-    }
+async function readStore(options?: { forceFresh?: boolean; clone?: boolean }): Promise<NormalizedStore> {
+  const raw = await loadRawStore({ forceFresh: options?.forceFresh });
+  const normalized = normalizeStoreShape(raw);
+  if (options?.clone) {
+    return JSON.parse(JSON.stringify(normalized));
   }
+  return normalized;
+}
+
+async function writeStore(data: NormalizedStore): Promise<void> {
+  await persistRawStore(data);
+}
+
+// ====================================================
+// COMBINED SINGLE-READ FETCHERS (FAST HOMEPAGE & ADMIN)
+// ====================================================
+export async function getHomepageData(): Promise<{
+  categories: Category[];
+  products: Product[];
+  banners: Banner[];
+  brandShowcase: BrandShowcase;
+}> {
+  const store = await readStore();
+  cleanupExpiredReservationsInternal(store);
+
+  const categories = [...store.categories]
+    .filter((c) => c.is_published)
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
+
+  const hasActiveRes = hasActiveReservationsInternal(store);
+  const products = store.products
+    .filter((p) => p.is_published)
+    .map((p) => {
+      const norm = normalizeProduct(p);
+      return hasActiveRes ? applyReservationsToProduct(norm, store) : norm;
+    });
+
+  const banners = [...store.banners]
+    .filter((b) => b.is_published)
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
+
+  const brandShowcase = store.brand_showcase || defaultBrandShowcase;
+
+  return { categories, products, banners, brandShowcase };
+}
+
+export async function getAdminBootstrapData(options?: { forceFresh?: boolean }): Promise<{
+  products: Product[];
+  categories: Category[];
+  banners: Banner[];
+  orders: Order[];
+  settings: SiteSettings;
+  colors: ProductColor[];
+  sizes: CategorySize[];
+  brands: Brand[];
+  brandShowcase: BrandShowcase;
+}> {
+  const store = await readStore({ forceFresh: options?.forceFresh });
+
+  return {
+    products: store.products.map(normalizeProduct),
+    categories: [...store.categories].sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99)),
+    banners: [...store.banners].sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99)),
+    orders: [...store.orders].sort(
+      (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+    ),
+    settings: store.settings || {},
+    colors: store.colors,
+    sizes: [...store.sizes].sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99)),
+    brands: [...store.brands].sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99)),
+    brandShowcase: store.brand_showcase || defaultBrandShowcase,
+  };
 }
 
 // ----------------------------------------------------
-// CATEGORIES (Local Store is Primary Source of Truth)
+// CATEGORIES
 // ----------------------------------------------------
 export async function getCategories(): Promise<Category[]> {
-  const store = readLocalStore();
-  return (store.categories || [])
+  const store = await readStore();
+  return [...store.categories]
     .filter((c: Category) => c.is_published)
     .sort((a: Category, b: Category) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 }
 
 export async function getAllCategoriesAdmin(): Promise<Category[]> {
-  const store = readLocalStore();
-  return (store.categories || []).sort(
+  const store = await readStore({ forceFresh: true });
+  return [...store.categories].sort(
     (a: Category, b: Category) => (a.sort_order ?? 99) - (b.sort_order ?? 99)
   );
 }
@@ -153,198 +193,189 @@ export async function getCategoryBySlug(slug: string): Promise<Category | null> 
 }
 
 export async function saveCategory(category: Partial<Category>): Promise<Category> {
-  const store = readLocalStore();
-  store.categories = store.categories || [];
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.categories = store.categories || [];
 
-  // Match by id OR by slug so we never create duplicate categories when editing
-  const existingIndex = store.categories.findIndex(
-    (c: Category) =>
-      (category.id && c.id === category.id) ||
-      (category.slug && c.slug === category.slug)
-  );
-
-  const existing = existingIndex >= 0 ? store.categories[existingIndex] : null;
-  const id = existing?.id || category.id || `cat-${Date.now()}`;
-
-  const newCat: Category = {
-    id,
-    name: category.name || existing?.name || 'Untitled Category',
-    slug: category.slug || existing?.slug || `cat-${Date.now()}`,
-    parent_id: category.parent_id ? category.parent_id : null,
-    description: category.description !== undefined ? category.description : (existing?.description || ''),
-    image_url: category.image_url !== undefined ? category.image_url : (existing?.image_url || ''),
-    image_public_id:
-      category.image_public_id !== undefined
-        ? category.image_public_id
-        : (existing?.image_public_id || ''),
-    sort_order: category.sort_order ?? existing?.sort_order ?? store.categories.length + 1,
-    is_published: category.is_published ?? existing?.is_published ?? true,
-  };
-
-  if (existingIndex >= 0) {
-    store.categories[existingIndex] = newCat;
-  } else {
-    store.categories.push(newCat);
-  }
-
-  // If the user updated "shoes" photo, also sync "footwear" homepage card if footwear still has default image
-  if (newCat.slug === 'shoes' && newCat.image_url) {
-    const fwIdx = store.categories.findIndex((c: Category) => c.slug === 'footwear');
-    if (fwIdx >= 0) {
-      store.categories[fwIdx].image_url = newCat.image_url;
-      store.categories[fwIdx].image_public_id = newCat.image_public_id;
+    // Match by id first; only match by slug when creating/updating without an id
+    let existingIndex = -1;
+    if (category.id) {
+      existingIndex = store.categories.findIndex((c: Category) => c.id === category.id);
     }
-  }
-
-  writeLocalStore(store);
-
-  if (supabase) {
-    try {
-      await supabase.from('categories').upsert(newCat);
-    } catch (e) {
-      // Ignore if RLS blocks anonymous upsert
+    if (existingIndex < 0 && !category.id && category.slug) {
+      existingIndex = store.categories.findIndex((c: Category) => c.slug === category.slug);
     }
-  }
 
-  return newCat;
+    const existing = existingIndex >= 0 ? store.categories[existingIndex] : null;
+    const id = existing?.id || category.id || `cat-${Date.now()}`;
+
+    const rawSortOrder = category.sort_order;
+    const parsedSortOrder =
+      rawSortOrder !== undefined &&
+      rawSortOrder !== null &&
+      String(rawSortOrder).trim() !== '' &&
+      !Number.isNaN(Number(rawSortOrder))
+        ? Number(rawSortOrder)
+        : (existing?.sort_order ?? store.categories.length + 1);
+
+    const resolvedParentId =
+      category.parent_id !== undefined
+        ? (category.parent_id ? category.parent_id : null)
+        : (existing?.parent_id ?? null);
+
+    const newCat: Category = {
+      id,
+      name: category.name !== undefined ? category.name : (existing?.name || 'Untitled Category'),
+      slug: category.slug !== undefined ? category.slug : (existing?.slug || `cat-${Date.now()}`),
+      parent_id: resolvedParentId,
+      description: category.description !== undefined ? category.description : (existing?.description || ''),
+      image_url: category.image_url !== undefined ? category.image_url : (existing?.image_url || ''),
+      image_public_id:
+        category.image_public_id !== undefined
+          ? category.image_public_id
+          : (existing?.image_public_id || ''),
+      sort_order: parsedSortOrder,
+      is_published: category.is_published ?? existing?.is_published ?? true,
+    };
+
+    if (existingIndex >= 0) {
+      store.categories[existingIndex] = newCat;
+    } else {
+      store.categories.push(newCat);
+    }
+
+    // If the user updated "shoes" photo, also sync "footwear" homepage card
+    if (newCat.slug === 'shoes' && newCat.image_url) {
+      const fwIdx = store.categories.findIndex((c: Category) => c.slug === 'footwear');
+      if (fwIdx >= 0) {
+        store.categories[fwIdx].image_url = newCat.image_url;
+        store.categories[fwIdx].image_public_id = newCat.image_public_id;
+      }
+    }
+
+    await writeStore(store);
+    return newCat;
+  });
 }
 
 export async function deleteCategory(id: string): Promise<boolean> {
-  const store = readLocalStore();
-  store.categories = (store.categories || []).filter((c: Category) => c.id !== id);
-  writeLocalStore(store);
-
-  if (supabase) {
-    try {
-      await supabase.from('categories').delete().eq('id', id);
-    } catch (e) {}
-  }
-  return true;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.categories = (store.categories || []).filter((c: Category) => c.id !== id);
+    await writeStore(store);
+    return true;
+  });
 }
 
 // ----------------------------------------------------
 // PRODUCT SIZES (Category-Specific Size Management)
 // ----------------------------------------------------
 export async function getSizes(categoryId?: string): Promise<CategorySize[]> {
-  const store = readLocalStore();
+  const store = await readStore();
   let list = (store.sizes || []).filter((s: CategorySize) => s.is_active !== false);
   if (categoryId) {
     list = list.filter((s: CategorySize) => s.category_id === categoryId);
   }
-  return list.sort((a: CategorySize, b: CategorySize) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
+  return [...list].sort((a: CategorySize, b: CategorySize) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 }
 
 export async function getAllSizesAdmin(categoryId?: string): Promise<CategorySize[]> {
-  const store = readLocalStore();
+  const store = await readStore({ forceFresh: true });
   let list = store.sizes || [];
   if (categoryId) {
     list = list.filter((s: CategorySize) => s.category_id === categoryId);
   }
-  return list.sort((a: CategorySize, b: CategorySize) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
+  return [...list].sort((a: CategorySize, b: CategorySize) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 }
 
 export async function saveSize(size: Partial<CategorySize>): Promise<CategorySize> {
-  const store = readLocalStore();
-  store.sizes = store.sizes || [];
-  const id = size.id || `sz-${Date.now()}`;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.sizes = store.sizes || [];
+    const id = size.id || `sz-${Date.now()}`;
 
-  let categoryName = size.category_name;
-  if (!categoryName && size.category_id) {
-    const cat = (store.categories || []).find((c: Category) => c.id === size.category_id);
-    if (cat) categoryName = cat.name;
-  }
+    let categoryName = size.category_name;
+    if (!categoryName && size.category_id) {
+      const cat = (store.categories || []).find((c: Category) => c.id === size.category_id);
+      if (cat) categoryName = cat.name;
+    }
 
-  const newSize: CategorySize = {
-    id,
-    category_id: size.category_id || '',
-    category_name: categoryName || '',
-    name: size.name ? size.name.trim() : 'Standard',
-    sort_order: size.sort_order ?? store.sizes.length + 1,
-    is_active: size.is_active ?? true,
-    created_at: size.created_at || new Date().toISOString(),
-  };
+    const newSize: CategorySize = {
+      id,
+      category_id: size.category_id || '',
+      category_name: categoryName || '',
+      name: size.name ? size.name.trim() : 'Standard',
+      sort_order: size.sort_order !== undefined && !Number.isNaN(Number(size.sort_order))
+        ? Number(size.sort_order)
+        : store.sizes.length + 1,
+      is_active: size.is_active ?? true,
+      created_at: size.created_at || new Date().toISOString(),
+    };
 
-  const existingIdx = store.sizes.findIndex((s: CategorySize) => s.id === id);
-  if (existingIdx >= 0) {
-    store.sizes[existingIdx] = { ...store.sizes[existingIdx], ...newSize };
-  } else {
-    store.sizes.push(newSize);
-  }
-  writeLocalStore(store);
-
-  if (supabase) {
-    try {
-      await supabase.from('category_sizes').upsert(newSize);
-    } catch (e) {}
-  }
-
-  return newSize;
+    const existingIdx = store.sizes.findIndex((s: CategorySize) => s.id === id);
+    if (existingIdx >= 0) {
+      store.sizes[existingIdx] = { ...store.sizes[existingIdx], ...newSize };
+    } else {
+      store.sizes.push(newSize);
+    }
+    await writeStore(store);
+    return newSize;
+  });
 }
 
 export async function deleteSize(id: string): Promise<boolean> {
-  const store = readLocalStore();
-  store.sizes = (store.sizes || []).filter((s: CategorySize) => s.id !== id);
-  writeLocalStore(store);
-  if (supabase) {
-    try {
-      await supabase.from('category_sizes').delete().eq('id', id);
-    } catch (e) {}
-  }
-  return true;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.sizes = (store.sizes || []).filter((s: CategorySize) => s.id !== id);
+    await writeStore(store);
+    return true;
+  });
 }
 
 // ----------------------------------------------------
 // PRODUCT COLORS (Dedicated Color Management)
 // ----------------------------------------------------
 export async function getColors(): Promise<ProductColor[]> {
-  const store = readLocalStore();
+  const store = await readStore();
   return (store.colors || []).filter((c: ProductColor) => c.is_active !== false);
 }
 
 export async function getAllColorsAdmin(): Promise<ProductColor[]> {
-  const store = readLocalStore();
+  const store = await readStore({ forceFresh: true });
   return store.colors || [];
 }
 
 export async function saveColor(color: Partial<ProductColor>): Promise<ProductColor> {
-  const store = readLocalStore();
-  store.colors = store.colors || [];
-  const id = color.id || `col-${Date.now()}`;
-  const newColor: ProductColor = {
-    id,
-    name: color.name ? color.name.trim() : 'Untitled Color',
-    hex: color.hex ? color.hex.trim() : '#000000',
-    is_active: color.is_active ?? true,
-    created_at: color.created_at || new Date().toISOString(),
-  };
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.colors = store.colors || [];
+    const id = color.id || `col-${Date.now()}`;
+    const newColor: ProductColor = {
+      id,
+      name: color.name ? color.name.trim() : 'Untitled Color',
+      hex: color.hex ? color.hex.trim() : '#000000',
+      is_active: color.is_active ?? true,
+      created_at: color.created_at || new Date().toISOString(),
+    };
 
-  const existingIdx = store.colors.findIndex((c: ProductColor) => c.id === id);
-  if (existingIdx >= 0) {
-    store.colors[existingIdx] = { ...store.colors[existingIdx], ...newColor };
-  } else {
-    store.colors.push(newColor);
-  }
-  writeLocalStore(store);
-
-  if (supabase) {
-    try {
-      await supabase.from('colors').upsert(newColor);
-    } catch (e) {}
-  }
-
-  return newColor;
+    const existingIdx = store.colors.findIndex((c: ProductColor) => c.id === id);
+    if (existingIdx >= 0) {
+      store.colors[existingIdx] = { ...store.colors[existingIdx], ...newColor };
+    } else {
+      store.colors.push(newColor);
+    }
+    await writeStore(store);
+    return newColor;
+  });
 }
 
 export async function deleteColor(id: string): Promise<boolean> {
-  const store = readLocalStore();
-  store.colors = (store.colors || []).filter((c: ProductColor) => c.id !== id);
-  writeLocalStore(store);
-  if (supabase) {
-    try {
-      await supabase.from('colors').delete().eq('id', id);
-    } catch (e) {}
-  }
-  return true;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.colors = (store.colors || []).filter((c: ProductColor) => c.id !== id);
+    await writeStore(store);
+    return true;
+  });
 }
 
 export function normalizeProduct(p: Product): Product {
@@ -402,6 +433,19 @@ export function normalizeProduct(p: Product): Product {
 // ====================================================
 // STOCK RESERVATION & INVENTORY LOCKING HELPERS
 // ====================================================
+
+function hasActiveReservationsInternal(store: any, excludeToken?: string): boolean {
+  if (!Array.isArray(store.stock_reservations) || store.stock_reservations.length === 0) {
+    return false;
+  }
+  const now = Date.now();
+  return store.stock_reservations.some(
+    (r: StockReservation) =>
+      r.status === 'active' &&
+      new Date(r.expires_at).getTime() > now &&
+      (!excludeToken || r.reservation_token !== excludeToken)
+  );
+}
 
 export function cleanupExpiredReservationsInternal(store: any): boolean {
   const now = Date.now();
@@ -521,6 +565,10 @@ export function getPhysicalStockInternal(prod: Product, target: StockTarget): nu
 
 export function applyReservationsToProduct(p: Product, store: any, excludeToken?: string): Product {
   if (!p) return p;
+  if (!hasActiveReservationsInternal(store, excludeToken)) {
+    return p;
+  }
+
   const clone: Product = JSON.parse(JSON.stringify(p));
 
   if (Array.isArray(clone.colors) && clone.colors.length > 0) {
@@ -577,7 +625,7 @@ export function applyReservationsToProduct(p: Product, store: any, excludeToken?
 }
 
 // ----------------------------------------------------
-// PRODUCTS (Local Store is Primary Source of Truth)
+// PRODUCTS
 // ----------------------------------------------------
 export async function getProducts(options?: {
   categorySlug?: string;
@@ -592,11 +640,16 @@ export async function getProducts(options?: {
   sort?: string;
   excludeReservationToken?: string;
 }): Promise<Product[]> {
-  const store = readLocalStore();
+  const store = await readStore();
   cleanupExpiredReservationsInternal(store);
+  const hasActiveRes = hasActiveReservationsInternal(store, options?.excludeReservationToken);
+
   let list: Product[] = (store.products || [])
-    .map((p: Product) => applyReservationsToProduct(normalizeProduct(p), store, options?.excludeReservationToken))
-    .filter((p: Product) => p.is_published);
+    .filter((p: Product) => p.is_published)
+    .map((p: Product) => {
+      const norm = normalizeProduct(p);
+      return hasActiveRes ? applyReservationsToProduct(norm, store, options?.excludeReservationToken) : norm;
+    });
 
   if (options?.brandId) {
     list = list.filter((p) => p.brand_id === options.brandId);
@@ -712,513 +765,399 @@ export async function getPaginatedProducts(options?: {
 }
 
 export async function getAllProductsAdmin(): Promise<Product[]> {
-  const store = readLocalStore();
+  const store = await readStore({ forceFresh: true });
   return (store.products || []).map(normalizeProduct);
 }
 
 export async function getProductBySlug(slug: string, excludeReservationToken?: string): Promise<Product | null> {
-  const store = readLocalStore();
+  const store = await readStore();
   cleanupExpiredReservationsInternal(store);
   const product = (store.products || []).find((p: Product) => p.slug === slug || p.id === slug);
-  return product ? applyReservationsToProduct(normalizeProduct(product), store, excludeReservationToken) : null;
+  if (!product) return null;
+  const norm = normalizeProduct(product);
+  return applyReservationsToProduct(norm, store, excludeReservationToken);
 }
 
 export async function saveProduct(product: Partial<Product>): Promise<Product> {
-  const store = readLocalStore();
-  store.products = store.products || [];
-  const id = product.id || `prod-${Date.now()}`;
-  const now = new Date().toISOString();
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.products = store.products || [];
+    const id = product.id || `prod-${Date.now()}`;
+    const now = new Date().toISOString();
 
-  let productImages = product.images || [];
-  if (productImages.length === 0 && product.colors && product.colors.length > 0) {
-    const colorWithImg = product.colors.find((c) => (c.images && c.images.length > 0) || c.image_url);
-    if (colorWithImg) {
-      if (colorWithImg.images && colorWithImg.images.length > 0) {
-        productImages = colorWithImg.images.map((img, idx) => ({
-          id: img.id || `img-${id}-${idx}`,
-          product_id: id,
-          image_url: img.url,
-          image_public_id: img.public_id || '',
-          alt_text: product.name || 'Product Image',
-          sort_order: idx + 1,
-          is_primary: idx === 0,
-        }));
-      } else if (colorWithImg.image_url) {
-        productImages = [{
-          id: `img-${id}-0`,
-          product_id: id,
-          image_url: colorWithImg.image_url,
-          image_public_id: colorWithImg.image_public_id || '',
-          alt_text: product.name || 'Product Image',
-          sort_order: 1,
-          is_primary: true,
-        }];
+    let productImages = product.images || [];
+    if (productImages.length === 0 && product.colors && product.colors.length > 0) {
+      const colorWithImg = product.colors.find((c) => (c.images && c.images.length > 0) || c.image_url);
+      if (colorWithImg) {
+        if (colorWithImg.images && colorWithImg.images.length > 0) {
+          productImages = colorWithImg.images.map((img, idx) => ({
+            id: img.id || `img-${id}-${idx}`,
+            product_id: id,
+            image_url: img.url,
+            image_public_id: img.public_id || '',
+            alt_text: product.name || 'Product Image',
+            sort_order: idx + 1,
+            is_primary: idx === 0,
+          }));
+        } else if (colorWithImg.image_url) {
+          productImages = [{
+            id: `img-${id}-0`,
+            product_id: id,
+            image_url: colorWithImg.image_url,
+            image_public_id: colorWithImg.image_public_id || '',
+            alt_text: product.name || 'Product Image',
+            sort_order: 1,
+            is_primary: true,
+          }];
+        }
       }
     }
-  }
 
-  const newProd: Product = {
-    id,
-    name: product.name || 'Untitled Product',
-    slug: product.slug || `prod-${Date.now()}`,
-    description: product.description || '',
-    category_id: product.category_id || '',
-    category_slug: product.category_slug || '',
-    category_name: product.category_name || '',
-    subcategory_id: product.subcategory_id || '',
-    subcategory_slug: product.subcategory_slug || '',
-    subcategory_name: product.subcategory_name || '',
-    brand_id: product.brand_id || null,
-    brand_name: (() => {
-      if (product.brand_name) return product.brand_name;
-      if (product.brand_id) {
-        const b = (store.brands || []).find((brand: Brand) => brand.id === product.brand_id);
-        return b?.name || null;
-      }
-      return null;
-    })(),
-    brand_slug: (() => {
-      if (product.brand_slug) return product.brand_slug;
-      if (product.brand_id) {
-        const b = (store.brands || []).find((brand: Brand) => brand.id === product.brand_id);
-        return b?.slug || null;
-      }
-      return null;
-    })(),
-    sku: product.sku || `NOT-${Date.now().toString().slice(-4)}`,
-    price: Number(product.price) || 0,
-    compare_at_price: product.compare_at_price ? Number(product.compare_at_price) : null,
-    is_bestseller: !!product.is_bestseller,
-    is_featured: !!product.is_featured,
-    is_new_arrival: !!product.is_new_arrival,
-    is_published: product.is_published ?? true,
-    rating_score: product.rating_score || 4.8,
-    rating_count: product.rating_count || 0,
-    images: productImages,
-    variants: product.variants || [],
-    colors: product.colors || [],
-    product_mode: product.product_mode || (product.colors && product.colors.length > 0 ? 'variant' : 'normal'),
-    stock: product.stock !== undefined ? Number(product.stock) : (product.variants?.reduce((s, v) => s + (v.inventory_quantity || 0), 0) ?? 25),
-    sizes: product.sizes || [],
-    material: product.material || '',
-    care_instructions: product.care_instructions || '',
-    specifications: (() => {
-      if (!Array.isArray(product.specifications)) return [];
-      const seenKeys = new Set<string>();
-      const valid: ProductSpecification[] = [];
+    const newProd: Product = {
+      id,
+      name: product.name || 'Untitled Product',
+      slug: product.slug || `prod-${Date.now()}`,
+      description: product.description || '',
+      category_id: product.category_id || '',
+      category_slug: product.category_slug || '',
+      category_name: product.category_name || '',
+      subcategory_id: product.subcategory_id || '',
+      subcategory_slug: product.subcategory_slug || '',
+      subcategory_name: product.subcategory_name || '',
+      brand_id: product.brand_id || null,
+      brand_name: (() => {
+        if (product.brand_name) return product.brand_name;
+        if (product.brand_id) {
+          const b = (store.brands || []).find((brand: Brand) => brand.id === product.brand_id);
+          return b?.name || null;
+        }
+        return null;
+      })(),
+      brand_slug: (() => {
+        if (product.brand_slug) return product.brand_slug;
+        if (product.brand_id) {
+          const b = (store.brands || []).find((brand: Brand) => brand.id === product.brand_id);
+          return b?.slug || null;
+        }
+        return null;
+      })(),
+      sku: product.sku || `NOT-${Date.now().toString().slice(-4)}`,
+      price: Number(product.price) || 0,
+      compare_at_price: product.compare_at_price ? Number(product.compare_at_price) : null,
+      is_bestseller: !!product.is_bestseller,
+      is_featured: !!product.is_featured,
+      is_new_arrival: !!product.is_new_arrival,
+      is_published: product.is_published ?? true,
+      rating_score: product.rating_score || 4.8,
+      rating_count: product.rating_count || 0,
+      images: productImages,
+      variants: product.variants || [],
+      colors: product.colors || [],
+      product_mode: product.product_mode || (product.colors && product.colors.length > 0 ? 'variant' : 'normal'),
+      stock: product.stock !== undefined ? Number(product.stock) : (product.variants?.reduce((s, v) => s + (v.inventory_quantity || 0), 0) ?? 25),
+      sizes: product.sizes || [],
+      material: product.material || '',
+      care_instructions: product.care_instructions || '',
+      specifications: (() => {
+        if (!Array.isArray(product.specifications)) return [];
+        const seenKeys = new Set<string>();
+        const valid: ProductSpecification[] = [];
 
-      product.specifications.forEach((s, idx) => {
-        if (!s || !s.key || !s.key.trim()) return;
-        const trimmedKey = s.key.trim();
-        const keyLower = trimmedKey.toLowerCase();
-        if (seenKeys.has(keyLower)) return; // Prevent duplicate keys for the same product
-        const val = s.value !== undefined && s.value !== null ? s.value.toString().trim() : '';
-        if (!val) return; // Skip empty values
-        seenKeys.add(keyLower);
+        product.specifications.forEach((s, idx) => {
+          if (!s || !s.key || !s.key.trim()) return;
+          const trimmedKey = s.key.trim();
+          const keyLower = trimmedKey.toLowerCase();
+          if (seenKeys.has(keyLower)) return;
+          const val = s.value !== undefined && s.value !== null ? s.value.toString().trim() : '';
+          if (!val) return;
+          seenKeys.add(keyLower);
 
-        valid.push({
-          id: s.id || `spec-${id}-${idx}-${Date.now()}`,
-          key: trimmedKey,
-          value: val,
-          sort_order: s.sort_order !== undefined ? Number(s.sort_order) : (idx + 1),
+          valid.push({
+            id: s.id || `spec-${id}-${idx}-${Date.now()}`,
+            key: trimmedKey,
+            value: val,
+            sort_order: s.sort_order !== undefined ? Number(s.sort_order) : (idx + 1),
+          });
         });
-      });
-      return valid.sort((a, b) => (a.sort_order ?? 999) - (b.sort_order ?? 999));
-    })(),
-    created_at: product.created_at || now,
-  };
+        return valid.sort((a, b) => (a.sort_order ?? 999) - (b.sort_order ?? 999));
+      })(),
+      created_at: product.created_at || now,
+    };
 
-  const existingIndex = store.products.findIndex((p: Product) => p.id === id);
-  if (existingIndex >= 0) {
-    store.products[existingIndex] = { ...store.products[existingIndex], ...newProd };
-  } else {
-    store.products.push(newProd);
-  }
-  writeLocalStore(store);
-
-  if (supabase) {
-    try {
-      await supabase.from('products').upsert(newProd);
-    } catch (e) {}
-  }
-
-  return newProd;
+    const existingIndex = store.products.findIndex((p: Product) => p.id === id);
+    if (existingIndex >= 0) {
+      store.products[existingIndex] = { ...store.products[existingIndex], ...newProd };
+    } else {
+      store.products.push(newProd);
+    }
+    await writeStore(store);
+    return newProd;
+  });
 }
 
 export async function deleteProduct(id: string): Promise<boolean> {
-  const store = readLocalStore();
-  store.products = (store.products || []).filter((p: Product) => p.id !== id);
-  writeLocalStore(store);
-
-  if (supabase) {
-    try {
-      await supabase.from('products').delete().eq('id', id);
-    } catch (e) {}
-  }
-  return true;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.products = (store.products || []).filter((p: Product) => p.id !== id);
+    await writeStore(store);
+    return true;
+  });
 }
 
 // ----------------------------------------------------
 // BANNERS (Multiple Hero & Promotional Banners)
 // ----------------------------------------------------
 export async function getBanners(): Promise<Banner[]> {
-  const store = readLocalStore();
-  return (store.banners || [])
+  const store = await readStore();
+  return [...store.banners]
     .filter((b: Banner) => b.is_published)
     .sort((a: Banner, b: Banner) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 }
 
 export async function getAllBannersAdmin(): Promise<Banner[]> {
-  const store = readLocalStore();
-  return (store.banners || []).sort(
+  const store = await readStore({ forceFresh: true });
+  return [...store.banners].sort(
     (a: Banner, b: Banner) => (a.sort_order ?? 99) - (b.sort_order ?? 99)
   );
 }
 
 export async function saveBanner(banner: Partial<Banner>): Promise<Banner> {
-  const store = readLocalStore();
-  store.banners = store.banners || [];
-  const id = banner.id || `ban-${Date.now()}`;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.banners = store.banners || [];
+    const id = banner.id || `ban-${Date.now()}`;
 
-  let ctaUrl = banner.cta_url || '/';
-  if (banner.destination_type === 'category' && banner.destination_id) {
-    const cat = (store.categories || []).find((c: Category) => c.id === banner.destination_id);
-    if (cat) ctaUrl = `/category/${cat.slug}`;
-  } else if (banner.destination_type === 'product' && banner.destination_id) {
-    const prod = (store.products || []).find((p: Product) => p.id === banner.destination_id);
-    if (prod) ctaUrl = `/product/${prod.slug}`;
-  }
+    let ctaUrl = banner.cta_url || '/';
+    if (banner.destination_type === 'category' && banner.destination_id) {
+      const cat = (store.categories || []).find((c: Category) => c.id === banner.destination_id);
+      if (cat) ctaUrl = `/category/${cat.slug}`;
+    } else if (banner.destination_type === 'product' && banner.destination_id) {
+      const prod = (store.products || []).find((p: Product) => p.id === banner.destination_id);
+      if (prod) ctaUrl = `/product/${prod.slug}`;
+    }
 
-  const newBanner: Banner = {
-    id,
-    section: banner.section || 'hero',
-    title: banner.title || '',
-    subtitle: banner.subtitle || '',
-    description: banner.description || '',
-    cta_label: banner.cta_label || 'Shop Now',
-    cta_url: ctaUrl,
-    destination_type: banner.destination_type || 'custom',
-    destination_id: banner.destination_id || null,
-    image_url: banner.image_url || '',
-    image_public_id: banner.image_public_id || '',
-    badge_text: banner.badge_text || '',
-    sort_order: banner.sort_order ?? store.banners.length + 1,
-    is_published: banner.is_published ?? true,
-  };
+    const parsedSortOrder =
+      banner.sort_order !== undefined &&
+      banner.sort_order !== null &&
+      !Number.isNaN(Number(banner.sort_order))
+        ? Number(banner.sort_order)
+        : store.banners.length + 1;
 
-  // Match only by ID so multiple banners can be saved in any section
-  const existingIndex = store.banners.findIndex((b: Banner) => b.id === id);
-  if (existingIndex >= 0) {
-    store.banners[existingIndex] = { ...store.banners[existingIndex], ...newBanner };
-  } else {
-    store.banners.push(newBanner);
-  }
-  writeLocalStore(store);
+    const newBanner: Banner = {
+      id,
+      section: banner.section || 'hero',
+      title: banner.title || '',
+      subtitle: banner.subtitle || '',
+      description: banner.description || '',
+      cta_label: banner.cta_label || 'Shop Now',
+      cta_url: ctaUrl,
+      destination_type: banner.destination_type || 'custom',
+      destination_id: banner.destination_id || null,
+      image_url: banner.image_url || '',
+      image_public_id: banner.image_public_id || '',
+      badge_text: banner.badge_text || '',
+      sort_order: parsedSortOrder,
+      is_published: banner.is_published ?? true,
+    };
 
-  if (supabase) {
-    try {
-      await supabase.from('banners').upsert(newBanner);
-    } catch (e) {}
-  }
-
-  return newBanner;
+    const existingIndex = store.banners.findIndex((b: Banner) => b.id === id);
+    if (existingIndex >= 0) {
+      store.banners[existingIndex] = { ...store.banners[existingIndex], ...newBanner };
+    } else {
+      store.banners.push(newBanner);
+    }
+    await writeStore(store);
+    return newBanner;
+  });
 }
 
 export async function deleteBanner(id: string): Promise<boolean> {
-  const store = readLocalStore();
-  store.banners = (store.banners || []).filter((b: Banner) => b.id !== id);
-  writeLocalStore(store);
-  if (supabase) {
-    try {
-      await supabase.from('banners').delete().eq('id', id);
-    } catch (e) {}
-  }
-  return true;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.banners = (store.banners || []).filter((b: Banner) => b.id !== id);
+    await writeStore(store);
+    return true;
+  });
 }
 
 // ----------------------------------------------------
 // SITE SETTINGS
 // ----------------------------------------------------
 export async function getSiteSettings(): Promise<SiteSettings> {
-  const store = readLocalStore();
+  const store = await readStore();
   return store.settings || {};
 }
 
 export async function updateSiteSettings(settings: Partial<SiteSettings>): Promise<SiteSettings> {
-  const store = readLocalStore();
-  store.settings = { ...store.settings, ...settings };
-  writeLocalStore(store);
-  return store.settings;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.settings = { ...store.settings, ...settings };
+    await writeStore(store);
+    return store.settings;
+  });
 }
 
 // ----------------------------------------------------
 // BRAND SHOWCASE SECTION (TANAY by notions)
 // ----------------------------------------------------
 export async function getBrandShowcase(): Promise<BrandShowcase> {
-  const store = readLocalStore();
-  let showcase: BrandShowcase = store.brand_showcase || defaultBrandShowcase;
-
-  if (supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('brand_showcase')
-        .select('*')
-        .eq('id', showcase.id || 'brand-showcase-tanay')
-        .maybeSingle();
-
-      if (!error && data) {
-        showcase = { ...showcase, ...data };
-      }
-    } catch (e) {
-      // Safe fallback to store.json
-    }
-  }
-
-  return showcase;
+  const store = await readStore();
+  return store.brand_showcase || defaultBrandShowcase;
 }
 
 export async function updateBrandShowcase(data: Partial<BrandShowcase>): Promise<BrandShowcase> {
-  const store = readLocalStore();
-  const current = store.brand_showcase || defaultBrandShowcase;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    const current = store.brand_showcase || defaultBrandShowcase;
 
-  let resolvedSlug = data.category_slug;
-  if (data.category_id && !resolvedSlug) {
-    const cats = store.categories || [];
-    const matched = cats.find((c: Category) => c.id === data.category_id);
-    if (matched) {
-      resolvedSlug = matched.slug;
+    let resolvedSlug = data.category_slug;
+    if (data.category_id && !resolvedSlug) {
+      const cats = store.categories || [];
+      const matched = cats.find((c: Category) => c.id === data.category_id);
+      if (matched) {
+        resolvedSlug = matched.slug;
+      }
     }
-  }
 
-  let resolvedBrandSlug = data.brand_slug;
-  if (data.brand_id && !resolvedBrandSlug) {
-    const brands = store.brands || [];
-    const matchedBrand = brands.find((b: Brand) => b.id === data.brand_id);
-    if (matchedBrand) {
-      resolvedBrandSlug = matchedBrand.slug;
+    let resolvedBrandSlug = data.brand_slug;
+    if (data.brand_id && !resolvedBrandSlug) {
+      const brands = store.brands || [];
+      const matchedBrand = brands.find((b: Brand) => b.id === data.brand_id);
+      if (matchedBrand) {
+        resolvedBrandSlug = matchedBrand.slug;
+      }
     }
-  }
 
-  const updated: BrandShowcase = {
-    ...current,
-    ...data,
-    id: current.id || 'brand-showcase-tanay',
-    category_slug: resolvedSlug !== undefined ? resolvedSlug : current.category_slug,
-    brand_id: data.brand_id !== undefined ? data.brand_id : current.brand_id,
-    brand_slug: resolvedBrandSlug !== undefined ? resolvedBrandSlug : current.brand_slug,
-    updated_at: new Date().toISOString(),
-  };
+    const updated: BrandShowcase = {
+      ...current,
+      ...data,
+      id: current.id || 'brand-showcase-tanay',
+      category_slug: resolvedSlug !== undefined ? resolvedSlug : current.category_slug,
+      brand_id: data.brand_id !== undefined ? data.brand_id : current.brand_id,
+      brand_slug: resolvedBrandSlug !== undefined ? resolvedBrandSlug : current.brand_slug,
+      updated_at: new Date().toISOString(),
+    };
 
-  store.brand_showcase = updated;
-  writeLocalStore(store);
-
-  if (supabase) {
-    try {
-      await supabase.from('brand_showcase').upsert(updated);
-    } catch (e) {
-      console.error('Supabase brand_showcase upsert non-blocking error:', e);
-    }
-  }
-
-  return updated;
+    store.brand_showcase = updated;
+    await writeStore(store);
+    return updated;
+  });
 }
 
 // ----------------------------------------------------
-// BRANDS (Local Store is Primary Source of Truth)
+// BRANDS
 // ----------------------------------------------------
 export async function getBrands(): Promise<Brand[]> {
-  const store = readLocalStore();
-  let brands: Brand[] = (store.brands || [])
+  const store = await readStore();
+  return [...store.brands]
     .filter((b: Brand) => b.is_active !== false)
     .sort((a: Brand, b: Brand) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
-
-  if (supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('brands')
-        .select('*')
-        .eq('is_active', true)
-        .order('sort_order', { ascending: true });
-      if (!error && Array.isArray(data) && data.length > 0) {
-        const map = new Map(brands.map((b) => [b.id, b]));
-        data.forEach((sb) => map.set(sb.id, sb));
-        brands = Array.from(map.values()).sort(
-          (a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99)
-        );
-      }
-    } catch (e) {}
-  }
-  return brands;
 }
 
 export async function getAllBrandsAdmin(): Promise<Brand[]> {
-  const store = readLocalStore();
-  let brands: Brand[] = (store.brands || []).sort(
+  const store = await readStore({ forceFresh: true });
+  return [...store.brands].sort(
     (a: Brand, b: Brand) => (a.sort_order ?? 99) - (b.sort_order ?? 99)
   );
-
-  if (supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('brands')
-        .select('*')
-        .order('sort_order', { ascending: true });
-      if (!error && Array.isArray(data) && data.length > 0) {
-        const map = new Map(brands.map((b) => [b.id, b]));
-        data.forEach((sb) => map.set(sb.id, sb));
-        brands = Array.from(map.values()).sort(
-          (a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99)
-        );
-      }
-    } catch (e) {}
-  }
-  return brands;
 }
 
 export async function getBrandBySlug(slug: string): Promise<Brand | null> {
-  const store = readLocalStore();
-  let brand = (store.brands || []).find(
+  const store = await readStore();
+  const brand = (store.brands || []).find(
     (b: Brand) => b.slug.toLowerCase() === slug.toLowerCase() || b.id === slug
   );
-
-  if (!brand && supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('brands')
-        .select('*')
-        .or(`slug.eq.${slug},id.eq.${slug}`)
-        .maybeSingle();
-      if (!error && data) {
-        brand = data;
-      }
-    } catch (e) {}
-  }
   return brand || null;
 }
 
 export async function saveBrand(brand: Partial<Brand>): Promise<Brand> {
-  const store = readLocalStore();
-  store.brands = store.brands || [];
-  const id = brand.id || `brand-${Date.now()}`;
-  const now = new Date().toISOString();
-  const slug = (brand.slug || brand.name || id)
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/(^-|-$)/g, '');
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.brands = store.brands || [];
+    const id = brand.id || `brand-${Date.now()}`;
+    const now = new Date().toISOString();
+    const slug = (brand.slug || brand.name || id)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '');
 
-  const newBrand: Brand = {
-    id,
-    name: (brand.name || 'Untitled Brand').trim(),
-    slug,
-    description: brand.description || '',
-    logo_url: brand.logo_url || '',
-    logo_public_id: brand.logo_public_id || '',
-    banner_url: brand.banner_url || '',
-    banner_public_id: brand.banner_public_id || '',
-    website_url: brand.website_url || '',
-    is_active: brand.is_active !== false,
-    sort_order: brand.sort_order !== undefined ? Number(brand.sort_order) : store.brands.length + 1,
-    created_at: brand.created_at || now,
-    updated_at: now,
-  };
+    const newBrand: Brand = {
+      id,
+      name: (brand.name || 'Untitled Brand').trim(),
+      slug,
+      description: brand.description || '',
+      logo_url: brand.logo_url || '',
+      logo_public_id: brand.logo_public_id || '',
+      banner_url: brand.banner_url || '',
+      banner_public_id: brand.banner_public_id || '',
+      website_url: brand.website_url || '',
+      is_active: brand.is_active !== false,
+      sort_order: brand.sort_order !== undefined && !Number.isNaN(Number(brand.sort_order))
+        ? Number(brand.sort_order)
+        : store.brands.length + 1,
+      created_at: brand.created_at || now,
+      updated_at: now,
+    };
 
-  const existingIdx = store.brands.findIndex((b: Brand) => b.id === id);
-  if (existingIdx >= 0) {
-    store.brands[existingIdx] = { ...store.brands[existingIdx], ...newBrand };
-  } else {
-    store.brands.push(newBrand);
-  }
-
-  // Sync cached brand info across products belonging to this brand
-  if (Array.isArray(store.products)) {
-    store.products.forEach((p: Product) => {
-      if (p.brand_id === id) {
-        p.brand_name = newBrand.name;
-        p.brand_slug = newBrand.slug;
-      }
-    });
-  }
-
-  writeLocalStore(store);
-
-  if (supabase) {
-    try {
-      await supabase.from('brands').upsert(newBrand);
-    } catch (e) {
-      console.error('Supabase saveBrand non-blocking sync error:', e);
+    const existingIdx = store.brands.findIndex((b: Brand) => b.id === id);
+    if (existingIdx >= 0) {
+      store.brands[existingIdx] = { ...store.brands[existingIdx], ...newBrand };
+    } else {
+      store.brands.push(newBrand);
     }
-  }
 
-  return newBrand;
+    // Sync cached brand info across products belonging to this brand
+    if (Array.isArray(store.products)) {
+      store.products.forEach((p: Product) => {
+        if (p.brand_id === id) {
+          p.brand_name = newBrand.name;
+          p.brand_slug = newBrand.slug;
+        }
+      });
+    }
+
+    await writeStore(store);
+    return newBrand;
+  });
 }
 
 export async function deleteBrand(id: string): Promise<boolean> {
-  const store = readLocalStore();
-  store.brands = (store.brands || []).filter((b: Brand) => b.id !== id);
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.brands = (store.brands || []).filter((b: Brand) => b.id !== id);
 
-  // Unlink brand from products without deleting the products
-  if (Array.isArray(store.products)) {
-    store.products.forEach((p: Product) => {
-      if (p.brand_id === id) {
-        p.brand_id = null;
-        p.brand_name = null;
-        p.brand_slug = null;
-      }
-    });
-  }
-
-  writeLocalStore(store);
-
-  if (supabase) {
-    try {
-      await supabase.from('brands').delete().eq('id', id);
-    } catch (e) {
-      console.error('Supabase deleteBrand non-blocking sync error:', e);
+    // Unlink brand from products without deleting the products
+    if (Array.isArray(store.products)) {
+      store.products.forEach((p: Product) => {
+        if (p.brand_id === id) {
+          p.brand_id = null;
+          p.brand_name = null;
+          p.brand_slug = null;
+        }
+      });
     }
-  }
 
-  return true;
+    await writeStore(store);
+    return true;
+  });
 }
 
 // ----------------------------------------------------
 // ORDERS
 // ----------------------------------------------------
 export async function getOrdersAdmin(): Promise<Order[]> {
-  const store = readLocalStore();
-  let orders: Order[] = store.orders || [];
-
-  if (supabase) {
-    try {
-      const { data, error } = await supabase.from('orders').select('*').order('created_at', { ascending: false });
-      if (!error && Array.isArray(data) && data.length > 0) {
-        const existingNumbers = new Set(orders.map((o) => o.order_number));
-        for (const sbOrder of data) {
-          if (!existingNumbers.has(sbOrder.order_number)) {
-            orders.push({
-              ...sbOrder,
-              items: sbOrder.items || [],
-            });
-          }
-        }
-      }
-    } catch (e) {
-      console.error('Failed to query orders from Supabase:', e);
-    }
-  }
-
-  return orders;
+  const store = await readStore({ forceFresh: true });
+  return [...store.orders].sort(
+    (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+  );
 }
 
 export async function deleteOrder(id: string): Promise<boolean> {
-  const store = readLocalStore();
-  store.orders = (store.orders || []).filter((o: Order) => o.id !== id);
-  writeLocalStore(store);
-  if (supabase) {
-    try {
-      await supabase.from('orders').delete().eq('id', id);
-    } catch (e) {}
-  }
-  return true;
+  return inventoryMutex.acquire(async () => {
+    const store = await readStore({ forceFresh: true, clone: true });
+    store.orders = (store.orders || []).filter((o: Order) => o.id !== id);
+    await writeStore(store);
+    return true;
+  });
 }
 
 // Helper to deduct physical stock for items
@@ -1281,7 +1220,7 @@ function deductPhysicalStockInternal(store: any, items: any[]) {
 
 export async function saveOrder(order: Partial<Order>): Promise<Order> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     store.orders = store.orders || [];
     store.stock_reservations = store.stock_reservations || [];
 
@@ -1320,6 +1259,7 @@ export async function saveOrder(order: Partial<Order>): Promise<Order> {
       payment_status: order.payment_status ?? existing?.payment_status ?? 'pending',
       tracking_carrier: order.tracking_carrier ?? existing?.tracking_carrier ?? '',
       tracking_number: order.tracking_number ?? existing?.tracking_number ?? '',
+      tracking_url: order.tracking_url ?? existing?.tracking_url ?? '',
       notes: order.notes ?? existing?.notes ?? '',
       created_at: order.created_at ?? existing?.created_at ?? now,
       items: (order.items && order.items.length > 0) ? order.items : (existing?.items ?? []),
@@ -1338,14 +1278,12 @@ export async function saveOrder(order: Partial<Order>): Promise<Order> {
 
     const isPaid = newOrder.payment_status === 'paid';
 
-    // Idempotency: check if order was already confirmed and paid
     if (existingIdx >= 0) {
-      const existing = store.orders[existingIdx];
-      const wasPaid = existing.payment_status === 'paid';
-      store.orders[existingIdx] = { ...existing, ...newOrder };
+      const existingOrder = store.orders[existingIdx];
+      const wasPaid = existingOrder.payment_status === 'paid';
+      store.orders[existingIdx] = { ...existingOrder, ...newOrder };
 
       if (!wasPaid && isPaid) {
-        // Find reservation and confirm
         const resv = store.stock_reservations.find(
           (r: StockReservation) =>
             r.order_number === orderNumber ||
@@ -1373,36 +1311,7 @@ export async function saveOrder(order: Partial<Order>): Promise<Order> {
       }
     }
 
-    if (supabase) {
-      try {
-        await supabase.from('orders').upsert({
-          id: newOrder.id,
-          order_number: newOrder.order_number,
-          customer_name: newOrder.customer_name,
-          customer_email: newOrder.customer_email,
-          customer_phone: newOrder.customer_phone,
-          shipping_address: newOrder.shipping_address,
-          subtotal: newOrder.subtotal,
-          shipping_amount: newOrder.shipping_amount,
-          discount_amount: newOrder.discount_amount || 0,
-          total_amount: newOrder.total_amount,
-          currency: newOrder.currency || 'INR',
-          status: newOrder.status,
-          payment_status: newOrder.payment_status,
-          tracking_carrier: newOrder.tracking_carrier || '',
-          tracking_number: newOrder.tracking_number || '',
-          notes: newOrder.notes || '',
-          created_at: newOrder.created_at,
-          items: newOrder.items,
-          razorpay_order_id: newOrder.razorpay_order_id || '',
-          razorpay_payment_id: newOrder.razorpay_payment_id || '',
-        }, { onConflict: 'order_number' });
-      } catch (e) {
-        console.error('Supabase saveOrder non-blocking sync error:', e);
-      }
-    }
-
-    writeLocalStore(store);
+    await writeStore(store);
     return newOrder;
   });
 }
@@ -1441,10 +1350,9 @@ export interface ReservationResult {
 
 export async function createStockReservation(params: CreateReservationParams): Promise<ReservationResult> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     cleanupExpiredReservationsInternal(store);
 
-    // If an existing token is provided, release its previous reservation first
     if (params.existingReservationToken && Array.isArray(store.stock_reservations)) {
       const prev = store.stock_reservations.find(
         (r: StockReservation) => r.reservation_token === params.existingReservationToken && r.status === 'active'
@@ -1457,7 +1365,6 @@ export async function createStockReservation(params: CreateReservationParams): P
 
     const reservationItems: StockReservationItem[] = [];
 
-    // Atomically validate each item against physical stock minus other active reservations
     for (const item of params.items) {
       const prod = (store.products || []).find(
         (p: Product) => p.id === item.productId || p.slug === item.productId
@@ -1491,7 +1398,6 @@ export async function createStockReservation(params: CreateReservationParams): P
           : '';
 
         if (physicalStock >= qty) {
-          // Stock exists physically, but is currently held in an active checkout by another customer
           return {
             success: false,
             error: `The item "${prod.name}${variantDesc}" is currently reserved by another customer during checkout. Please try again shortly.`,
@@ -1522,7 +1428,6 @@ export async function createStockReservation(params: CreateReservationParams): P
       });
     }
 
-    // All items available: create new reservation record
     const duration = params.durationMinutes && params.durationMinutes > 0 ? params.durationMinutes : 10;
     const now = new Date();
     const expiresAt = new Date(now.getTime() + duration * 60 * 1000).toISOString();
@@ -1544,26 +1449,12 @@ export async function createStockReservation(params: CreateReservationParams): P
 
     store.stock_reservations = store.stock_reservations || [];
     store.stock_reservations.unshift(newReservation);
-    writeLocalStore(store);
-
-    if (supabase) {
-      try {
-        await supabase.from('stock_reservations').insert({
-          id: newReservation.id,
-          reservation_token: newReservation.reservation_token,
-          order_number: newReservation.order_number,
-          razorpay_order_id: newReservation.razorpay_order_id,
-          customer_email: newReservation.customer_email,
-          items: newReservation.items,
-          status: newReservation.status,
-          expires_at: newReservation.expires_at,
-          created_at: newReservation.created_at,
-          updated_at: newReservation.updated_at,
-        });
-      } catch (e) {
-        console.error('Supabase stock_reservations insert non-blocking sync error:', e);
-      }
+    // Prune old expired/released reservations beyond last 50 to keep store compact
+    if (store.stock_reservations.length > 50) {
+      store.stock_reservations = store.stock_reservations.slice(0, 50);
     }
+
+    await writeStore(store);
 
     return {
       success: true,
@@ -1583,10 +1474,9 @@ export async function confirmStockReservationAndDeduct(
   params: ConfirmReservationParams
 ): Promise<{ success: boolean; error?: string; alreadyProcessed?: boolean }> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     store.stock_reservations = store.stock_reservations || [];
 
-    // Idempotency check: check if order already confirmed
     const existingOrder = (store.orders || []).find(
       (o: Order) =>
         (params.orderNumber && o.order_number === params.orderNumber) ||
@@ -1597,7 +1487,6 @@ export async function confirmStockReservationAndDeduct(
       return { success: true, alreadyProcessed: true };
     }
 
-    // Find reservation
     const resv = store.stock_reservations.find(
       (r: StockReservation) =>
         (params.reservationToken && r.reservation_token === params.reservationToken) ||
@@ -1611,7 +1500,6 @@ export async function confirmStockReservationAndDeduct(
 
     const itemsToDeduct = resv?.items || params.orderData?.items || [];
 
-    // If reservation expired or released, verify if stock is still physically available
     if (resv && (resv.status === 'expired' || resv.status === 'released')) {
       for (const item of itemsToDeduct) {
         const prod = (store.products || []).find((p: Product) => p.id === item.product_id);
@@ -1634,10 +1522,8 @@ export async function confirmStockReservationAndDeduct(
       }
     }
 
-    // Deduct physical stock
     deductPhysicalStockInternal(store, itemsToDeduct);
 
-    // Mark reservation as confirmed
     if (resv) {
       resv.status = 'confirmed';
       resv.updated_at = new Date().toISOString();
@@ -1646,19 +1532,7 @@ export async function confirmStockReservationAndDeduct(
       }
     }
 
-    writeLocalStore(store);
-
-    if (supabase && resv) {
-      try {
-        await supabase
-          .from('stock_reservations')
-          .update({ status: 'confirmed', updated_at: new Date().toISOString() })
-          .eq('id', resv.id);
-      } catch (e) {
-        console.error('Supabase stock_reservations confirm non-blocking sync error:', e);
-      }
-    }
-
+    await writeStore(store);
     return { success: true };
   });
 }
@@ -1669,7 +1543,7 @@ export async function releaseStockReservation(params: {
   orderNumber?: string;
 }): Promise<{ success: boolean }> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     if (!Array.isArray(store.stock_reservations)) return { success: true };
 
     const resv = store.stock_reservations.find(
@@ -1682,18 +1556,7 @@ export async function releaseStockReservation(params: {
     if (resv && resv.status === 'active') {
       resv.status = 'released';
       resv.updated_at = new Date().toISOString();
-      writeLocalStore(store);
-
-      if (supabase) {
-        try {
-          await supabase
-            .from('stock_reservations')
-            .update({ status: 'released', updated_at: resv.updated_at })
-            .eq('id', resv.id);
-        } catch (e) {
-          console.error('Supabase stock_reservations release non-blocking sync error:', e);
-        }
-      }
+      await writeStore(store);
     }
 
     return { success: true };
@@ -1705,7 +1568,7 @@ export async function linkRazorpayOrderIdToReservation(
   razorpayOrderId: string
 ): Promise<boolean> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     if (!Array.isArray(store.stock_reservations)) return false;
 
     const resv = store.stock_reservations.find(
@@ -1715,16 +1578,7 @@ export async function linkRazorpayOrderIdToReservation(
     if (resv) {
       resv.razorpay_order_id = razorpayOrderId;
       resv.updated_at = new Date().toISOString();
-      writeLocalStore(store);
-
-      if (supabase) {
-        try {
-          await supabase
-            .from('stock_reservations')
-            .update({ razorpay_order_id: razorpayOrderId, updated_at: resv.updated_at })
-            .eq('id', resv.id);
-        } catch (e) {}
-      }
+      await writeStore(store);
       return true;
     }
     return false;
@@ -1747,7 +1601,7 @@ export async function getLiveStockStatus(
   isReserved: boolean;
   isAvailable: boolean;
 }> {
-  const store = readLocalStore();
+  const store = await readStore({ forceFresh: true });
   cleanupExpiredReservationsInternal(store);
 
   const prod = (store.products || []).find(
@@ -1811,7 +1665,7 @@ export async function createCustomer(data: {
   phone?: string;
 }): Promise<{ success: boolean; customer?: Customer; error?: string }> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     store.customers = store.customers || [];
 
     const normalizedEmail = (data.email || '').trim().toLowerCase();
@@ -1856,7 +1710,7 @@ export async function createCustomer(data: {
     };
 
     store.customers.push(newCustomer);
-    writeLocalStore(store);
+    await writeStore(store);
 
     const sanitized = { ...newCustomer };
     delete sanitized.password_hash;
@@ -1870,7 +1724,7 @@ export async function authenticateCustomer(
   email: string,
   password: string
 ): Promise<{ success: boolean; customer?: Customer; error?: string }> {
-  const store = readLocalStore();
+  const store = await readStore({ forceFresh: true });
   const normalizedEmail = (email || '').trim().toLowerCase();
 
   const customer: Customer | undefined = (store.customers || []).find(
@@ -1894,7 +1748,7 @@ export async function authenticateCustomer(
 }
 
 export async function getCustomerById(id: string): Promise<Customer | null> {
-  const store = readLocalStore();
+  const store = await readStore();
   const customer = (store.customers || []).find((c: Customer) => c.id === id);
   if (!customer) return null;
   const sanitized = { ...customer };
@@ -1904,7 +1758,7 @@ export async function getCustomerById(id: string): Promise<Customer | null> {
 }
 
 export async function getCustomerByEmail(email: string): Promise<Customer | null> {
-  const store = readLocalStore();
+  const store = await readStore();
   const normalized = (email || '').trim().toLowerCase();
   const customer = (store.customers || []).find(
     (c: Customer) => c.email.toLowerCase() === normalized
@@ -1921,7 +1775,7 @@ export async function updateCustomerProfile(
   data: { fullName?: string; phone?: string }
 ): Promise<Customer | null> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     store.customers = store.customers || [];
     const idx = store.customers.findIndex((c: Customer) => c.id === id);
     if (idx < 0) return null;
@@ -1933,7 +1787,7 @@ export async function updateCustomerProfile(
       store.customers[idx].phone = data.phone.trim();
     }
     store.customers[idx].updated_at = new Date().toISOString();
-    writeLocalStore(store);
+    await writeStore(store);
 
     const sanitized = { ...store.customers[idx] };
     delete sanitized.password_hash;
@@ -1947,11 +1801,11 @@ export async function updateCustomerProfile(
 // ====================================================
 
 export async function getCustomerAddresses(customerId: string): Promise<CustomerAddress[]> {
-  const store = readLocalStore();
+  const store = await readStore();
   const addresses: CustomerAddress[] = (store.customer_addresses || []).filter(
     (a: CustomerAddress) => a.customer_id === customerId
   );
-  return addresses.sort((a, b) => (b.is_default ? 1 : 0) - (a.is_default ? 1 : 0));
+  return [...addresses].sort((a, b) => (b.is_default ? 1 : 0) - (a.is_default ? 1 : 0));
 }
 
 export async function addCustomerAddress(
@@ -1959,14 +1813,13 @@ export async function addCustomerAddress(
   address: Omit<CustomerAddress, 'id' | 'customer_id' | 'created_at'>
 ): Promise<CustomerAddress> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     store.customer_addresses = store.customer_addresses || [];
 
     const existingForCust = store.customer_addresses.filter(
       (a: CustomerAddress) => a.customer_id === customerId
     );
 
-    // If it's the first address or marked default, set as default and unset others
     const isDefault = address.is_default || existingForCust.length === 0;
 
     if (isDefault) {
@@ -1993,7 +1846,7 @@ export async function addCustomerAddress(
     };
 
     store.customer_addresses.unshift(newAddress);
-    writeLocalStore(store);
+    await writeStore(store);
     return newAddress;
   });
 }
@@ -2004,7 +1857,7 @@ export async function updateCustomerAddress(
   address: Partial<CustomerAddress>
 ): Promise<CustomerAddress | null> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     store.customer_addresses = store.customer_addresses || [];
 
     const idx = store.customer_addresses.findIndex(
@@ -2026,7 +1879,7 @@ export async function updateCustomerAddress(
       updated_at: new Date().toISOString(),
     };
 
-    writeLocalStore(store);
+    await writeStore(store);
     return store.customer_addresses[idx];
   });
 }
@@ -2036,7 +1889,7 @@ export async function deleteCustomerAddress(
   addressId: string
 ): Promise<boolean> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     store.customer_addresses = store.customer_addresses || [];
 
     const initialLen = store.customer_addresses.length;
@@ -2048,7 +1901,6 @@ export async function deleteCustomerAddress(
       (a: CustomerAddress) => !(a.id === addressId && a.customer_id === customerId)
     );
 
-    // If deleted address was default, make the first remaining address default
     if (deletedWasDefault) {
       const remaining = store.customer_addresses.filter(
         (a: CustomerAddress) => a.customer_id === customerId
@@ -2058,7 +1910,7 @@ export async function deleteCustomerAddress(
       }
     }
 
-    writeLocalStore(store);
+    await writeStore(store);
     return store.customer_addresses.length < initialLen;
   });
 }
@@ -2068,7 +1920,7 @@ export async function setDefaultCustomerAddress(
   addressId: string
 ): Promise<boolean> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     store.customer_addresses = store.customer_addresses || [];
 
     let found = false;
@@ -2084,7 +1936,7 @@ export async function setDefaultCustomerAddress(
     });
 
     if (found) {
-      writeLocalStore(store);
+      await writeStore(store);
     }
     return found;
   });
@@ -2095,7 +1947,7 @@ export async function setDefaultCustomerAddress(
 // ====================================================
 
 export async function getCustomerOrders(email: string): Promise<Order[]> {
-  const store = readLocalStore();
+  const store = await readStore({ forceFresh: true });
   const normalized = (email || '').trim().toLowerCase();
   const orders: Order[] = (store.orders || []).filter(
     (o: Order) => o.customer_email.toLowerCase() === normalized
@@ -2119,7 +1971,7 @@ export async function createPasswordResetOtp(
   role: 'customer' | 'admin'
 ): Promise<{ success: boolean; otp?: string; name?: string; error?: string }> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     store.password_reset_otps = store.password_reset_otps || [];
 
     const normalizedEmail = (email || '').trim().toLowerCase();
@@ -2130,7 +1982,6 @@ export async function createPasswordResetOtp(
         (c: Customer) => c.email.toLowerCase() === normalizedEmail
       );
       if (!cust) {
-        // Obscured failure for security
         return { success: false, error: 'No account found with this email address.' };
       }
       recipientName = cust.full_name || 'Customer';
@@ -2142,7 +1993,6 @@ export async function createPasswordResetOtp(
       recipientName = 'Administrator';
     }
 
-    // Rate limiting: check cooldown of 60 seconds
     const now = Date.now();
     const recentOtp = store.password_reset_otps.find(
       (o: PasswordResetOtp) =>
@@ -2156,15 +2006,13 @@ export async function createPasswordResetOtp(
       return { success: false, error: 'A reset code was recently sent. Please wait 60 seconds before requesting another.' };
     }
 
-    // Clean up old OTPs for this email
     store.password_reset_otps = store.password_reset_otps.filter(
       (o: PasswordResetOtp) => !(o.email.toLowerCase() === normalizedEmail && o.role === role)
     );
 
-    // Generate secure 6-digit numeric OTP
     const rawOtp = Math.floor(100000 + Math.random() * 900000).toString();
     const otpHash = hashOtp(rawOtp);
-    const expiresAt = new Date(now + 10 * 60 * 1000).toISOString(); // 10 minutes
+    const expiresAt = new Date(now + 10 * 60 * 1000).toISOString();
 
     const newRecord: PasswordResetOtp = {
       id: `otp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -2178,7 +2026,7 @@ export async function createPasswordResetOtp(
     };
 
     store.password_reset_otps.unshift(newRecord);
-    writeLocalStore(store);
+    await writeStore(store);
 
     return {
       success: true,
@@ -2194,7 +2042,7 @@ export async function verifyPasswordResetOtp(
   otp: string
 ): Promise<{ success: boolean; error?: string }> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     const normalizedEmail = (email || '').trim().toLowerCase();
 
     const record = (store.password_reset_otps || []).find(
@@ -2214,7 +2062,7 @@ export async function verifyPasswordResetOtp(
 
     if (record.attempts >= 5) {
       record.used = true;
-      writeLocalStore(store);
+      await writeStore(store);
       return { success: false, error: 'Too many incorrect attempts. Please request a new reset code.' };
     }
 
@@ -2222,11 +2070,11 @@ export async function verifyPasswordResetOtp(
 
     const providedHash = hashOtp(otp.trim());
     if (providedHash !== record.otp_hash) {
-      writeLocalStore(store);
+      await writeStore(store);
       return { success: false, error: 'Invalid verification code. Please check and try again.' };
     }
 
-    writeLocalStore(store);
+    await writeStore(store);
     return { success: true };
   });
 }
@@ -2238,7 +2086,7 @@ export async function resetPasswordWithOtp(
   newPassword: string
 ): Promise<{ success: boolean; error?: string }> {
   return inventoryMutex.acquire(async () => {
-    const store = readLocalStore();
+    const store = await readStore({ forceFresh: true, clone: true });
     const normalizedEmail = (email || '').trim().toLowerCase();
 
     if (!newPassword || newPassword.length < 6) {
@@ -2265,7 +2113,6 @@ export async function resetPasswordWithOtp(
       return { success: false, error: 'Invalid reset code.' };
     }
 
-    // Mark OTP as used
     record.used = true;
 
     const { hash, salt } = hashPassword(newPassword);
@@ -2286,13 +2133,13 @@ export async function resetPasswordWithOtp(
       store.settings.admin_password_salt = salt;
     }
 
-    writeLocalStore(store);
+    await writeStore(store);
     return { success: true };
   });
 }
 
 export async function verifyAdminPassword(password: string): Promise<boolean> {
-  const store = readLocalStore();
+  const store = await readStore();
   if (store.settings?.admin_password_hash && store.settings?.admin_password_salt) {
     return verifyPassword(
       password,

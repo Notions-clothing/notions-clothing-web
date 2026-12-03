@@ -42,7 +42,6 @@ export default function BrandShowcaseSection({ brandShowcase }: BrandShowcaseSec
             src={background_image_url}
             alt={heading}
             fill
-            priority
             sizes="(max-width: 1280px) 100vw, 1280px"
             className="object-cover object-[70%_center] sm:object-[right_center]"
           />
