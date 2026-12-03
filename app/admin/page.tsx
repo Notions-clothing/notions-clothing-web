@@ -197,6 +197,9 @@ export default function AdminDashboardPage() {
   const [savingProduct, setSavingProduct] = useState(false);
   const [freeShippingInput, setFreeShippingInput] = useState<string>('1999');
   const [flatShippingInput, setFlatShippingInput] = useState<string>('99');
+  const [testEmailAddress, setTestEmailAddress] = useState<string>('aadithenterprises441@gmail.com');
+  const [testEmailTemplate, setTestEmailTemplate] = useState<'order' | 'shipping' | 'welcome' | 'otp'>('order');
+  const [sendingTestEmail, setSendingTestEmail] = useState<boolean>(false);
   const [storageStatus, setStorageStatus] = useState<{
     provider: 'supabase' | 'cloudinary_backup';
     supabaseConfigured: boolean;
@@ -3143,6 +3146,79 @@ export default function AdminDashboardPage() {
                           ACTIVE
                         </span>
                       </div>
+                    </div>
+                  </div>
+
+                  {/* Test Brevo Email Templates */}
+                  <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-2xs space-y-3.5">
+                    <div>
+                      <h3 className="text-base font-bold text-gray-900">Test Brevo Email Templates</h3>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        Send a real branded email with your NOTIONS® logo to verify delivery.
+                      </p>
+                    </div>
+
+                    <div className="space-y-2.5 text-xs">
+                      <div>
+                        <label className="block font-semibold text-gray-700 mb-1">Recipient Email</label>
+                        <input
+                          type="email"
+                          value={testEmailAddress}
+                          onChange={(e) => setTestEmailAddress(e.target.value)}
+                          placeholder="aadithenterprises441@gmail.com"
+                          className="w-full px-3 py-2 text-xs border border-gray-300 rounded-xl focus:border-[#143728] focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block font-semibold text-gray-700 mb-1">Email Template</label>
+                        <select
+                          value={testEmailTemplate}
+                          onChange={(e) => setTestEmailTemplate(e.target.value as any)}
+                          className="w-full px-3 py-2 text-xs bg-white border border-gray-300 rounded-xl focus:border-[#143728] focus:outline-none"
+                        >
+                          <option value="order">Order Confirmation (with Logo &amp; Product Photo)</option>
+                          <option value="shipping">Shipping &amp; Tracking Update (with Logo)</option>
+                          <option value="welcome">Customer Welcome Email (with Logo)</option>
+                          <option value="otp">Password Reset 6-Digit OTP (with Logo)</option>
+                        </select>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={sendingTestEmail}
+                        onClick={async () => {
+                          if (!testEmailAddress.trim()) {
+                            showNotification('Enter a recipient email address.', 'error');
+                            return;
+                          }
+                          setSendingTestEmail(true);
+                          try {
+                            const res = await fetch('/api/admin/test-email', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                email: testEmailAddress.trim(),
+                                template: testEmailTemplate,
+                              }),
+                            });
+                            const data = await res.json();
+                            if (res.ok && data.success) {
+                              showNotification(data.message || 'Test email sent successfully!');
+                            } else {
+                              showNotification(data.error || 'Failed to send test email.', 'error');
+                            }
+                          } catch (err: any) {
+                            showNotification(err?.message || 'Network error sending test email.', 'error');
+                          } finally {
+                            setSendingTestEmail(false);
+                          }
+                        }}
+                        className="w-full py-2.5 px-4 bg-[#143728] hover:bg-[#0d261b] text-white text-xs font-semibold rounded-xl transition cursor-pointer disabled:opacity-60 flex items-center justify-center gap-2"
+                      >
+                        <Mail className="w-3.5 h-3.5" />
+                        <span>{sendingTestEmail ? 'Sending Test Email...' : 'Send Test Email'}</span>
+                      </button>
                     </div>
                   </div>
 
