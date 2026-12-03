@@ -9,7 +9,7 @@ const CLOUD_KEY = process.env.CLOUDINARY_API_KEY || '439829747216486';
 const CLOUD_SECRET = process.env.CLOUDINARY_API_SECRET || '9sLPFPMON6UV2vYvPsEtvpaj1Mg';
 
 const CLOUD_STORE_PUBLIC_ID = 'notions/db/store.enc';
-const STORE_CACHE_TTL_MS = 5_000; // 5 seconds in-memory cache for fast storefront loads
+const STORE_CACHE_TTL_MS = 2_000; // 2 seconds in-memory cache for fast storefront loads & rapid cross-instance sync
 const CLOUD_FETCH_TIMEOUT_MS = 4_500;
 
 cloudinary.config({

@@ -9,7 +9,7 @@ const NO_CACHE_HEADERS = {
 };
 
 export async function GET() {
-  const settings = await getSiteSettings();
+  const settings = await getSiteSettings({ forceFresh: true });
   return NextResponse.json(settings, { headers: NO_CACHE_HEADERS });
 }
 

@@ -123,6 +123,11 @@ export default function BestSellersSection({ initialProducts, categories }: Best
         subSlug === tabClean ||
         combinedClean.includes(tabClean)
       );
+    }).sort((a, b) => {
+      // Prioritize explicitly marked Bestsellers, then newest products first
+      const bsDiff = (b.is_bestseller ? 1 : 0) - (a.is_bestseller ? 1 : 0);
+      if (bsDiff !== 0) return bsDiff;
+      return new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
     });
   }, [initialProducts, activeTab]);
 

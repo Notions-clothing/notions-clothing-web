@@ -109,6 +109,24 @@ async function writeStore(data: NormalizedStore): Promise<void> {
   await persistRawStore(data);
 }
 
+function cleanLabel(str: string | undefined | null): string {
+  if (!str) return '';
+  return str.replace(/[\u200B-\u200D\uFEFF\u2060]/g, '').trim();
+}
+
+function slugifyText(str: string): string {
+  return cleanLabel(str)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '');
+}
+
+function sortProductsNewestFirst(list: Product[]): Product[] {
+  return [...list].sort(
+    (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+  );
+}
+
 // ====================================================
 // COMBINED SINGLE-READ FETCHERS (FAST HOMEPAGE & ADMIN)
 // ====================================================
@@ -126,12 +144,14 @@ export async function getHomepageData(): Promise<{
     .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 
   const hasActiveRes = hasActiveReservationsInternal(store);
-  const products = store.products
-    .filter((p) => p.is_published)
-    .map((p) => {
-      const norm = normalizeProduct(p);
-      return hasActiveRes ? applyReservationsToProduct(norm, store) : norm;
-    });
+  const products = sortProductsNewestFirst(
+    store.products
+      .filter((p) => p.is_published)
+      .map((p) => {
+        const norm = normalizeProduct(p);
+        return hasActiveRes ? applyReservationsToProduct(norm, store) : norm;
+      })
+  );
 
   const banners = [...store.banners]
     .filter((b) => b.is_published)
@@ -156,7 +176,7 @@ export async function getAdminBootstrapData(options?: { forceFresh?: boolean }):
   const store = await readStore({ forceFresh: options?.forceFresh });
 
   return {
-    products: store.products.map(normalizeProduct),
+    products: sortProductsNewestFirst(store.products.map(normalizeProduct)),
     categories: [...store.categories].sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99)),
     banners: [...store.banners].sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99)),
     orders: [...store.orders].sort(
@@ -223,10 +243,27 @@ export async function saveCategory(category: Partial<Category>): Promise<Categor
         ? (category.parent_id ? category.parent_id : null)
         : (existing?.parent_id ?? null);
 
+    const cleanedName =
+      category.name !== undefined
+        ? cleanLabel(category.name) || 'Untitled Category'
+        : (existing?.name || 'Untitled Category');
+
+    const rawSlugInput =
+      category.slug !== undefined && cleanLabel(category.slug)
+        ? slugifyText(category.slug)
+        : (existing?.slug || slugifyText(cleanedName) || `cat-${Date.now()}`);
+
+    // Deduplicate slug against other categories
+    let finalSlug = rawSlugInput || `cat-${Date.now()}`;
+    let suffix = 2;
+    while (store.categories.some((c: Category) => c.id !== id && c.slug === finalSlug)) {
+      finalSlug = `${rawSlugInput}-${suffix++}`;
+    }
+
     const newCat: Category = {
       id,
-      name: category.name !== undefined ? category.name : (existing?.name || 'Untitled Category'),
-      slug: category.slug !== undefined ? category.slug : (existing?.slug || `cat-${Date.now()}`),
+      name: cleanedName,
+      slug: finalSlug,
       parent_id: resolvedParentId,
       description: category.description !== undefined ? category.description : (existing?.description || ''),
       image_url: category.image_url !== undefined ? category.image_url : (existing?.image_url || ''),
@@ -242,6 +279,27 @@ export async function saveCategory(category: Partial<Category>): Promise<Categor
       store.categories[existingIndex] = newCat;
     } else {
       store.categories.push(newCat);
+    }
+
+    // Sync renamed category/subcategory info across products & sizes
+    if (Array.isArray(store.products)) {
+      store.products.forEach((p: Product) => {
+        if (p.category_id === id) {
+          p.category_name = newCat.name;
+          p.category_slug = newCat.slug;
+        }
+        if (p.subcategory_id === id) {
+          p.subcategory_name = newCat.name;
+          p.subcategory_slug = newCat.slug;
+        }
+      });
+    }
+    if (Array.isArray(store.sizes)) {
+      store.sizes.forEach((s: CategorySize) => {
+        if (s.category_id === id) {
+          s.category_name = newCat.name;
+        }
+      });
     }
 
     // If the user updated "shoes" photo, also sync "footwear" homepage card
@@ -708,18 +766,18 @@ export async function getProducts(options?: {
         p.name.toLowerCase().includes(q) ||
         (p.description && p.description.toLowerCase().includes(q)) ||
         (p.category_name && p.category_name.toLowerCase().includes(q)) ||
-        (p.subcategory_name && p.subcategory_name.toLowerCase().includes(q))
+        (p.subcategory_name && p.subcategory_name.toLowerCase().includes(q)) ||
+        (p.brand_name && p.brand_name.toLowerCase().includes(q))
     );
   }
 
-  if (options?.sort) {
-    if (options.sort === 'price-low') {
-      list.sort((a, b) => a.price - b.price);
-    } else if (options.sort === 'price-high') {
-      list.sort((a, b) => b.price - a.price);
-    } else if (options.sort === 'newest') {
-      list.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-    }
+  if (options?.sort === 'price-low') {
+    list.sort((a, b) => a.price - b.price);
+  } else if (options?.sort === 'price-high') {
+    list.sort((a, b) => b.price - a.price);
+  } else {
+    // Default newest-first so newly added products always surface first across homepage & shop
+    list = sortProductsNewestFirst(list);
   }
 
   return list;
@@ -766,7 +824,7 @@ export async function getPaginatedProducts(options?: {
 
 export async function getAllProductsAdmin(): Promise<Product[]> {
   const store = await readStore({ forceFresh: true });
-  return (store.products || []).map(normalizeProduct);
+  return sortProductsNewestFirst((store.products || []).map(normalizeProduct));
 }
 
 export async function getProductBySlug(slug: string, excludeReservationToken?: string): Promise<Product | null> {
@@ -782,12 +840,86 @@ export async function saveProduct(product: Partial<Product>): Promise<Product> {
   return inventoryMutex.acquire(async () => {
     const store = await readStore({ forceFresh: true, clone: true });
     store.products = store.products || [];
-    const id = product.id || `prod-${Date.now()}`;
-    const now = new Date().toISOString();
+    const existingIndex = product.id
+      ? store.products.findIndex((p: Product) => p.id === product.id)
+      : -1;
+    const existing = existingIndex >= 0 ? store.products[existingIndex] : null;
 
-    let productImages = product.images || [];
-    if (productImages.length === 0 && product.colors && product.colors.length > 0) {
-      const colorWithImg = product.colors.find((c) => (c.images && c.images.length > 0) || c.image_url);
+    const id = existing?.id || product.id || `prod-${Date.now()}`;
+    const now = new Date().toISOString();
+    const cleanedName = cleanLabel(product.name) || existing?.name || 'Untitled Product';
+
+    // Ensure unique, clean URL slug
+    const baseSlug =
+      slugifyText(product.slug || '') ||
+      existing?.slug ||
+      slugifyText(cleanedName) ||
+      `prod-${Date.now()}`;
+    let finalSlug = baseSlug;
+    let slugCounter = 2;
+    while (store.products.some((p: Product) => p.id !== id && p.slug === finalSlug)) {
+      finalSlug = `${baseSlug}-${slugCounter++}`;
+    }
+
+    // Resolve and sanitize Main Category & Subcategory references from authoritative store.categories
+    let resolvedCatId = product.category_id ?? existing?.category_id ?? '';
+    let resolvedSubId = product.subcategory_id ?? existing?.subcategory_id ?? '';
+
+    const matchedCat = resolvedCatId
+      ? (store.categories || []).find((c: Category) => c.id === resolvedCatId)
+      : undefined;
+
+    // Guard against subcategory accidentally passed as category_id
+    if (matchedCat && matchedCat.parent_id) {
+      if (!resolvedSubId) {
+        resolvedSubId = matchedCat.id;
+      }
+      resolvedCatId = matchedCat.parent_id;
+    }
+
+    const mainCatObj = resolvedCatId
+      ? (store.categories || []).find((c: Category) => c.id === resolvedCatId)
+      : undefined;
+    const subCatObj = resolvedSubId
+      ? (store.categories || []).find((c: Category) => c.id === resolvedSubId)
+      : undefined;
+
+    const resolvedCatSlug = mainCatObj?.slug || product.category_slug || existing?.category_slug || '';
+    const resolvedCatName = mainCatObj?.name || product.category_name || existing?.category_name || '';
+    const resolvedSubSlug = resolvedSubId ? (subCatObj?.slug || product.subcategory_slug || '') : '';
+    const resolvedSubName = resolvedSubId ? (subCatObj?.name || product.subcategory_name || '') : '';
+
+    // Normalize colors & keep per-color stock consistent with per-size stocks
+    const resolvedMode: 'normal' | 'variant' =
+      product.product_mode ||
+      (product.colors && product.colors.length > 0 ? 'variant' : existing?.product_mode || 'normal');
+
+    const normalizedColors: ProductColorVariant[] = Array.isArray(product.colors)
+      ? product.colors.map((c) => {
+          const cleanSizes = Array.isArray(c.sizes)
+            ? c.sizes.map((s) => ({
+                ...s,
+                stock: Math.max(0, Number(s.stock) || 0),
+              }))
+            : [];
+          const colorStock =
+            cleanSizes.length > 0
+              ? cleanSizes.reduce((sum, s) => sum + s.stock, 0)
+              : Math.max(0, Number(c.stock) || 0);
+          return {
+            ...c,
+            stock: colorStock,
+            sizes: cleanSizes,
+            image_url: c.images?.[0]?.url || c.image_url || '',
+            image_public_id: c.images?.[0]?.public_id || c.image_public_id || '',
+          };
+        })
+      : [];
+
+    // Sync product-level images: in Variant Mode always reflect active color photos so edits/deletions stick
+    let productImages = Array.isArray(product.images) ? product.images : [];
+    if (resolvedMode === 'variant' && normalizedColors.length > 0) {
+      const colorWithImg = normalizedColors.find((c) => (c.images && c.images.length > 0) || c.image_url);
       if (colorWithImg) {
         if (colorWithImg.images && colorWithImg.images.length > 0) {
           productImages = colorWithImg.images.map((img, idx) => ({
@@ -795,7 +927,7 @@ export async function saveProduct(product: Partial<Product>): Promise<Product> {
             product_id: id,
             image_url: img.url,
             image_public_id: img.public_id || '',
-            alt_text: product.name || 'Product Image',
+            alt_text: cleanedName,
             sort_order: idx + 1,
             is_primary: idx === 0,
           }));
@@ -805,59 +937,114 @@ export async function saveProduct(product: Partial<Product>): Promise<Product> {
             product_id: id,
             image_url: colorWithImg.image_url,
             image_public_id: colorWithImg.image_public_id || '',
-            alt_text: product.name || 'Product Image',
+            alt_text: cleanedName,
             sort_order: 1,
             is_primary: true,
           }];
         }
       }
+    } else if (productImages.length === 0 && normalizedColors.length > 0) {
+      const colorWithImg = normalizedColors.find((c) => (c.images && c.images.length > 0) || c.image_url);
+      if (colorWithImg?.images && colorWithImg.images.length > 0) {
+        productImages = colorWithImg.images.map((img, idx) => ({
+          id: img.id || `img-${id}-${idx}`,
+          product_id: id,
+          image_url: img.url,
+          image_public_id: img.public_id || '',
+          alt_text: cleanedName,
+          sort_order: idx + 1,
+          is_primary: idx === 0,
+        }));
+      } else if (colorWithImg?.image_url) {
+        productImages = [{
+          id: `img-${id}-0`,
+          product_id: id,
+          image_url: colorWithImg.image_url,
+          image_public_id: colorWithImg.image_public_id || '',
+          alt_text: cleanedName,
+          sort_order: 1,
+          is_primary: true,
+        }];
+      }
+    }
+
+    // Compute accurate total stock across both Normal & Variant modes
+    const computedStock =
+      resolvedMode === 'variant' && normalizedColors.length > 0
+        ? normalizedColors.reduce((sum, c) => sum + (Number(c.stock) || 0), 0)
+        : product.stock !== undefined && product.stock !== null && !Number.isNaN(Number(product.stock))
+          ? Math.max(0, Number(product.stock))
+          : (product.variants?.reduce((s, v) => s + (Number(v.inventory_quantity) || 0), 0) ?? 0);
+
+    // Sync variants list in variant mode from color sizes so inventory views stay consistent
+    let normalizedVariants: ProductVariant[] = Array.isArray(product.variants) ? product.variants : [];
+    if (resolvedMode === 'variant' && normalizedColors.length > 0) {
+      const sizeTotals: Record<string, number> = {};
+      normalizedColors.forEach((c) => {
+        (c.sizes || []).forEach((s) => {
+          sizeTotals[s.size] = (sizeTotals[s.size] || 0) + (Number(s.stock) || 0);
+        });
+      });
+      const sizeKeys = Object.keys(sizeTotals);
+      if (sizeKeys.length > 0) {
+        normalizedVariants = sizeKeys.map((sz, i) => ({
+          id: `var-${id}-${i}`,
+          product_id: id,
+          size: sz,
+          inventory_quantity: sizeTotals[sz],
+          is_available: sizeTotals[sz] > 0,
+        }));
+      } else {
+        normalizedVariants = [];
+      }
     }
 
     const newProd: Product = {
       id,
-      name: product.name || 'Untitled Product',
-      slug: product.slug || `prod-${Date.now()}`,
-      description: product.description || '',
-      category_id: product.category_id || '',
-      category_slug: product.category_slug || '',
-      category_name: product.category_name || '',
-      subcategory_id: product.subcategory_id || '',
-      subcategory_slug: product.subcategory_slug || '',
-      subcategory_name: product.subcategory_name || '',
+      name: cleanedName,
+      slug: finalSlug,
+      description: product.description ?? existing?.description ?? '',
+      category_id: resolvedCatId,
+      category_slug: resolvedCatSlug,
+      category_name: resolvedCatName,
+      subcategory_id: resolvedSubId,
+      subcategory_slug: resolvedSubSlug,
+      subcategory_name: resolvedSubName,
       brand_id: product.brand_id || null,
       brand_name: (() => {
-        if (product.brand_name) return product.brand_name;
         if (product.brand_id) {
           const b = (store.brands || []).find((brand: Brand) => brand.id === product.brand_id);
-          return b?.name || null;
+          return b?.name || product.brand_name || null;
         }
         return null;
       })(),
       brand_slug: (() => {
-        if (product.brand_slug) return product.brand_slug;
         if (product.brand_id) {
           const b = (store.brands || []).find((brand: Brand) => brand.id === product.brand_id);
-          return b?.slug || null;
+          return b?.slug || product.brand_slug || null;
         }
         return null;
       })(),
-      sku: product.sku || `NOT-${Date.now().toString().slice(-4)}`,
-      price: Number(product.price) || 0,
-      compare_at_price: product.compare_at_price ? Number(product.compare_at_price) : null,
+      sku: (product.sku || existing?.sku || `NOT-${Date.now().toString().slice(-4)}`).trim(),
+      price: Math.max(0, Number(product.price) || 0),
+      compare_at_price:
+        product.compare_at_price && Number(product.compare_at_price) > 0
+          ? Number(product.compare_at_price)
+          : null,
       is_bestseller: !!product.is_bestseller,
       is_featured: !!product.is_featured,
       is_new_arrival: !!product.is_new_arrival,
-      is_published: product.is_published ?? true,
-      rating_score: product.rating_score || 4.8,
-      rating_count: product.rating_count || 0,
+      is_published: product.is_published ?? existing?.is_published ?? true,
+      rating_score: product.rating_score || existing?.rating_score || 4.8,
+      rating_count: product.rating_count ?? existing?.rating_count ?? 0,
       images: productImages,
-      variants: product.variants || [],
-      colors: product.colors || [],
-      product_mode: product.product_mode || (product.colors && product.colors.length > 0 ? 'variant' : 'normal'),
-      stock: product.stock !== undefined ? Number(product.stock) : (product.variants?.reduce((s, v) => s + (v.inventory_quantity || 0), 0) ?? 25),
-      sizes: product.sizes || [],
-      material: product.material || '',
-      care_instructions: product.care_instructions || '',
+      variants: normalizedVariants,
+      colors: normalizedColors,
+      product_mode: resolvedMode,
+      stock: computedStock,
+      sizes: Array.isArray(product.sizes) ? product.sizes : [],
+      material: product.material ?? existing?.material ?? '',
+      care_instructions: product.care_instructions ?? existing?.care_instructions ?? '',
       specifications: (() => {
         if (!Array.isArray(product.specifications)) return [];
         const seenKeys = new Set<string>();
@@ -881,14 +1068,14 @@ export async function saveProduct(product: Partial<Product>): Promise<Product> {
         });
         return valid.sort((a, b) => (a.sort_order ?? 999) - (b.sort_order ?? 999));
       })(),
-      created_at: product.created_at || now,
+      created_at: existing?.created_at || product.created_at || now,
     };
 
-    const existingIndex = store.products.findIndex((p: Product) => p.id === id);
     if (existingIndex >= 0) {
       store.products[existingIndex] = { ...store.products[existingIndex], ...newProd };
     } else {
-      store.products.push(newProd);
+      // Insert new products at the top so they appear immediately in Admin & Homepage
+      store.products.unshift(newProd);
     }
     await writeStore(store);
     return newProd;
@@ -983,8 +1170,8 @@ export async function deleteBanner(id: string): Promise<boolean> {
 // ----------------------------------------------------
 // SITE SETTINGS
 // ----------------------------------------------------
-export async function getSiteSettings(): Promise<SiteSettings> {
-  const store = await readStore();
+export async function getSiteSettings(options?: { forceFresh?: boolean }): Promise<SiteSettings> {
+  const store = await readStore({ forceFresh: options?.forceFresh });
   return store.settings || {};
 }
 
@@ -1000,8 +1187,8 @@ export async function updateSiteSettings(settings: Partial<SiteSettings>): Promi
 // ----------------------------------------------------
 // BRAND SHOWCASE SECTION (TANAY by notions)
 // ----------------------------------------------------
-export async function getBrandShowcase(): Promise<BrandShowcase> {
-  const store = await readStore();
+export async function getBrandShowcase(options?: { forceFresh?: boolean }): Promise<BrandShowcase> {
+  const store = await readStore({ forceFresh: options?.forceFresh });
   return store.brand_showcase || defaultBrandShowcase;
 }
 

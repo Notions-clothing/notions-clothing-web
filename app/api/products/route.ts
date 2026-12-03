@@ -3,6 +3,10 @@ import { getProducts, getPaginatedProducts } from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
 
+const NO_CACHE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+};
+
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const search = searchParams.get('q') || undefined;
@@ -41,7 +45,7 @@ export async function GET(request: Request) {
       isFeatured: isFeatured || undefined,
       isNewArrival: isNewArrival || undefined,
     });
-    return NextResponse.json(result);
+    return NextResponse.json(result, { headers: NO_CACHE_HEADERS });
   }
 
   const products = await getProducts({
@@ -56,5 +60,5 @@ export async function GET(request: Request) {
     isFeatured: isFeatured || undefined,
     isNewArrival: isNewArrival || undefined,
   });
-  return NextResponse.json(products);
+  return NextResponse.json(products, { headers: NO_CACHE_HEADERS });
 }

@@ -24,6 +24,7 @@ export default function BannerManagement({
   handleFileUpload,
 }: BannerManagementProps) {
   const [editingBanner, setEditingBanner] = useState<Partial<Banner> | null>(null);
+  const [sortOrderInput, setSortOrderInput] = useState<string>('1');
   const [uploadingImage, setUploadingImage] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sectionFilter, setSectionFilter] = useState<'all' | 'hero' | 'editorial'>('all');
@@ -42,11 +43,13 @@ export default function BannerManagement({
     isDeleting: false,
   });
 
-  const filteredBanners = banners.filter((b) => {
-    if (sectionFilter === 'hero') return b.section === 'hero';
-    if (sectionFilter === 'editorial') return b.section !== 'hero';
-    return true;
-  });
+  const filteredBanners = [...banners]
+    .filter((b) => {
+      if (sectionFilter === 'hero') return b.section === 'hero';
+      if (sectionFilter === 'editorial') return b.section !== 'hero';
+      return true;
+    })
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 
   const sectionLabels: Record<string, string> = {
     hero: 'Hero Slider Banner',
@@ -57,6 +60,7 @@ export default function BannerManagement({
   };
 
   const handleOpenAdd = () => {
+    const nextOrder = banners.length + 1;
     setEditingBanner({
       section: 'hero',
       title: '',
@@ -66,14 +70,16 @@ export default function BannerManagement({
       cta_url: '/',
       destination_type: 'custom',
       destination_id: null,
-      sort_order: banners.length + 1,
+      sort_order: nextOrder,
       is_published: true,
     });
+    setSortOrderInput(String(nextOrder));
     setSelectedProductCategoryId('');
   };
 
   const handleOpenEdit = (banner: Banner) => {
     setEditingBanner({ ...banner });
+    setSortOrderInput(String(banner.sort_order ?? 1));
     // If destination type is product, find the product's category to prefill dropdown
     if (banner.destination_type === 'product' && banner.destination_id) {
       const prod = products.find((p) => p.id === banner.destination_id);
@@ -89,12 +95,20 @@ export default function BannerManagement({
     e.preventDefault();
     if (!editingBanner) return;
 
+    const parsedOrder = parseInt(sortOrderInput, 10);
+    const finalSortOrder = Number.isNaN(parsedOrder)
+      ? (editingBanner.sort_order ?? banners.length + 1)
+      : Math.max(0, parsedOrder);
+
     setSaving(true);
     try {
       const res = await fetch('/api/admin/banners', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editingBanner),
+        body: JSON.stringify({
+          ...editingBanner,
+          sort_order: finalSortOrder,
+        }),
       });
 
       if (!res.ok) {
@@ -368,13 +382,18 @@ export default function BannerManagement({
                   <label className="block font-semibold text-gray-700 mb-1">Display Sort Order</label>
                   <input
                     type="number"
-                    value={editingBanner.sort_order ?? 1}
-                    onChange={(e) =>
-                      setEditingBanner({
-                        ...editingBanner,
-                        sort_order: Number(e.target.value),
-                      })
-                    }
+                    min="0"
+                    value={sortOrderInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSortOrderInput(val);
+                      if (val !== '' && !Number.isNaN(Number(val))) {
+                        setEditingBanner({
+                          ...editingBanner,
+                          sort_order: Math.max(0, Number(val)),
+                        });
+                      }
+                    }}
                     className="w-full px-3.5 py-2.5 text-sm border border-gray-300 rounded-xl"
                   />
                 </div>
@@ -419,6 +438,7 @@ export default function BannerManagement({
                         showNotification(err.message, 'error');
                       } finally {
                         setUploadingImage(false);
+                        e.target.value = '';
                       }
                     }}
                   />

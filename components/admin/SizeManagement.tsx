@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Plus,
   Edit2,
@@ -31,8 +31,10 @@ export default function SizeManagement({
   onRefresh,
   showNotification,
 }: SizeManagementProps) {
-  // Strictly filter to Main Categories only (exclude subcategories with parent_id)
-  const mainCategories = categories.filter((c) => !c.parent_id);
+  // Strictly filter to Main Categories only (exclude subcategories with parent_id), sorted by sort_order
+  const mainCategories = [...categories]
+    .filter((c) => !c.parent_id)
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>(
     mainCategories[0]?.id || ''
@@ -42,7 +44,16 @@ export default function SizeManagement({
 
   const [showModal, setShowModal] = useState(false);
   const [editingSize, setEditingSize] = useState<Partial<CategorySize> | null>(null);
+  const [sortOrderInput, setSortOrderInput] = useState<string>('1');
   const [saving, setSaving] = useState(false);
+
+  // Auto-select first main category once categories finish loading (fixes direct refresh on ?tab=sizes)
+  useEffect(() => {
+    if (mainCategories.length === 0) return;
+    if (!selectedCategoryId || !mainCategories.some((c) => c.id === selectedCategoryId)) {
+      setSelectedCategoryId(mainCategories[0].id);
+    }
+  }, [categories, selectedCategoryId]);
 
   // Delete Confirmation Modal State
   const [deleteModalState, setDeleteModalState] = useState<{
@@ -57,35 +68,40 @@ export default function SizeManagement({
 
   const selectedCategory = mainCategories.find((c) => c.id === selectedCategoryId) || categories.find((c) => c.id === selectedCategoryId);
 
-  // Filter sizes for the chosen category and search/status
-  const categorySizes = sizes.filter((s) => {
-    const matchesCategory = selectedCategoryId ? s.category_id === selectedCategoryId : true;
-    if (!matchesCategory) return false;
+  // Filter sizes for the chosen category and search/status, sorted by sort_order
+  const categorySizes = [...sizes]
+    .filter((s) => {
+      const matchesCategory = selectedCategoryId ? s.category_id === selectedCategoryId : true;
+      if (!matchesCategory) return false;
 
-    if (statusFilter === 'active' && s.is_active === false) return false;
-    if (statusFilter === 'inactive' && s.is_active !== false) return false;
+      if (statusFilter === 'active' && s.is_active === false) return false;
+      if (statusFilter === 'inactive' && s.is_active !== false) return false;
 
-    if (searchTerm.trim()) {
-      const q = searchTerm.toLowerCase();
-      if (!s.name.toLowerCase().includes(q)) return false;
-    }
+      if (searchTerm.trim()) {
+        const q = searchTerm.toLowerCase();
+        if (!s.name.toLowerCase().includes(q)) return false;
+      }
 
-    return true;
-  });
+      return true;
+    })
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 
   const handleOpenAdd = () => {
-    const nextOrder = sizes.filter((s) => s.category_id === selectedCategoryId).length + 1;
+    const targetCatId = selectedCategoryId || mainCategories[0]?.id || '';
+    const nextOrder = sizes.filter((s) => s.category_id === targetCatId).length + 1;
     setEditingSize({
-      category_id: selectedCategoryId || (categories[0]?.id || ''),
+      category_id: targetCatId,
       name: '',
       sort_order: nextOrder,
       is_active: true,
     });
+    setSortOrderInput(String(nextOrder));
     setShowModal(true);
   };
 
   const handleOpenEdit = (size: CategorySize) => {
     setEditingSize({ ...size });
+    setSortOrderInput(String(size.sort_order ?? 1));
     setShowModal(true);
   };
 
@@ -96,6 +112,11 @@ export default function SizeManagement({
       return;
     }
 
+    const parsedOrder = parseInt(sortOrderInput, 10);
+    const finalSortOrder = Number.isNaN(parsedOrder)
+      ? (editingSize.sort_order ?? 1)
+      : Math.max(0, parsedOrder);
+
     setSaving(true);
     try {
       const cat = categories.find((c) => c.id === editingSize.category_id);
@@ -103,7 +124,7 @@ export default function SizeManagement({
         ...editingSize,
         name: editingSize.name.trim(),
         category_name: cat ? cat.name : editingSize.category_name,
-        sort_order: Number(editingSize.sort_order) || 1,
+        sort_order: finalSortOrder,
       };
 
       const res = await fetch('/api/admin/sizes', {
@@ -519,14 +540,18 @@ export default function SizeManagement({
                 <label className="block font-bold text-gray-700 mb-1">Display Sort Order</label>
                 <input
                   type="number"
-                  min="1"
-                  value={editingSize.sort_order ?? 1}
-                  onChange={(e) =>
-                    setEditingSize({
-                      ...editingSize,
-                      sort_order: Number(e.target.value),
-                    })
-                  }
+                  min="0"
+                  value={sortOrderInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSortOrderInput(val);
+                    if (val !== '' && !Number.isNaN(Number(val))) {
+                      setEditingSize({
+                        ...editingSize,
+                        sort_order: Math.max(0, Number(val)),
+                      });
+                    }
+                  }}
                   className="w-full px-3.5 py-2 text-sm border border-gray-300 rounded-xl font-mono focus:outline-none focus:border-[#143728]"
                 />
                 <p className="text-[10px] text-gray-400 mt-1">

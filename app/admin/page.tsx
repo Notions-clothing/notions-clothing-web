@@ -76,9 +76,97 @@ import DeleteConfirmModal from '@/components/admin/DeleteConfirmModal';
 
 type AdminTab = 'dashboard' | 'products' | 'categories' | 'subcategories' | 'brands' | 'colors' | 'sizes' | 'orders' | 'banners' | 'brand_showcase' | 'settings';
 
+const VALID_ADMIN_TABS: ReadonlySet<AdminTab> = new Set<AdminTab>([
+  'dashboard',
+  'products',
+  'categories',
+  'subcategories',
+  'brands',
+  'colors',
+  'sizes',
+  'orders',
+  'banners',
+  'brand_showcase',
+  'settings',
+]);
+const ADMIN_TAB_STORAGE_KEY = 'notions_admin_active_tab';
+
+function isValidAdminTab(value: string | null | undefined): value is AdminTab {
+  return Boolean(value && VALID_ADMIN_TABS.has(value as AdminTab));
+}
+
+function getProductTotalStock(p: Product): number {
+  const isVariantMode =
+    p.product_mode === 'variant' || (Array.isArray(p.colors) && p.colors.length > 0);
+  if (isVariantMode && Array.isArray(p.colors) && p.colors.length > 0) {
+    return p.colors.reduce((sum, c) => {
+      if (Array.isArray(c.sizes) && c.sizes.length > 0) {
+        return sum + c.sizes.reduce((szSum, s) => szSum + (Number(s.stock) || 0), 0);
+      }
+      return sum + (Number(c.stock) || 0);
+    }, 0);
+  }
+  if (p.product_mode === 'normal') {
+    return Math.max(0, Number(p.stock) || 0);
+  }
+  if (Array.isArray(p.variants) && p.variants.length > 0) {
+    return p.variants.reduce((sum, v) => sum + (Number(v.inventory_quantity) || 0), 0);
+  }
+  return Math.max(0, Number(p.stock) || 0);
+}
+
 export default function AdminDashboardPage() {
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Sync active tab with URL (?tab=...) and sessionStorage so browser refresh stays on the current tab
+  const selectTab = (tab: AdminTab) => {
+    setActiveTab(tab);
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.setItem(ADMIN_TAB_STORAGE_KEY, tab);
+      } catch {
+        // Ignore storage errors in restricted browsers
+      }
+      const url = new URL(window.location.href);
+      if (tab === 'dashboard') {
+        url.searchParams.delete('tab');
+      } else {
+        url.searchParams.set('tab', tab);
+      }
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncFromLocation = () => {
+      const params = new URLSearchParams(window.location.search);
+      const urlTab = params.get('tab');
+      if (isValidAdminTab(urlTab)) {
+        setActiveTab(urlTab);
+        try {
+          window.sessionStorage.setItem(ADMIN_TAB_STORAGE_KEY, urlTab);
+        } catch {}
+        return;
+      }
+      try {
+        const storedTab = window.sessionStorage.getItem(ADMIN_TAB_STORAGE_KEY);
+        if (isValidAdminTab(storedTab)) {
+          setActiveTab(storedTab);
+          if (storedTab !== 'dashboard') {
+            const url = new URL(window.location.href);
+            url.searchParams.set('tab', storedTab);
+            window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+          }
+        }
+      } catch {}
+    };
+
+    syncFromLocation();
+    window.addEventListener('popstate', syncFromLocation);
+    return () => window.removeEventListener('popstate', syncFromLocation);
+  }, []);
 
   // Store Data State
   const [products, setProducts] = useState<Product[]>([]);
@@ -106,6 +194,9 @@ export default function AdminDashboardPage() {
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [savingCategory, setSavingCategory] = useState(false);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const [freeShippingInput, setFreeShippingInput] = useState<string>('1999');
+  const [flatShippingInput, setFlatShippingInput] = useState<string>('99');
 
   // Toast Notifications
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -136,6 +227,9 @@ export default function AdminDashboardPage() {
   const [showProductModal, setShowProductModal] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Partial<Product> | null>(null);
   const [productMode, setProductMode] = useState<'normal' | 'variant'>('variant');
+  const [productPriceInput, setProductPriceInput] = useState<string>('');
+  const [productComparePriceInput, setProductComparePriceInput] = useState<string>('');
+  const [productStockInput, setProductStockInput] = useState<string>('10');
   const [uploadingImage, setUploadingImage] = useState(false);
   const [customImageUrl, setCustomImageUrl] = useState('');
 
@@ -144,14 +238,10 @@ export default function AdminDashboardPage() {
   const [editingCategory, setEditingCategory] = useState<Partial<Category> | null>(null);
   const [categorySortOrderInput, setCategorySortOrderInput] = useState<string>('1');
 
-  // Banner Modal State
-  const [editingBanner, setEditingBanner] = useState<Partial<Banner> | null>(null);
-
   // Order Filters & Tracking State
   const [orderStatusFilter, setOrderStatusFilter] = useState<string>('all');
   const [orderSearch, setOrderSearch] = useState('');
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
-  const [copiedSql, setCopiedSql] = useState(false);
   const [copiedDim, setCopiedDim] = useState(false);
 
   // Fulfill & Ship Order Modal State
@@ -209,6 +299,12 @@ export default function AdminDashboardPage() {
         if (Array.isArray(data.brands)) setBrands(data.brands);
         if (data.settings && Object.keys(data.settings).length > 0) {
           setSettings((prev) => ({ ...prev, ...data.settings }));
+          if (data.settings.free_shipping_threshold !== undefined) {
+            setFreeShippingInput(String(data.settings.free_shipping_threshold));
+          }
+          if (data.settings.flat_shipping_rate !== undefined) {
+            setFlatShippingInput(String(data.settings.flat_shipping_rate));
+          }
         }
         setInitialLoaded(true);
         return;
@@ -254,6 +350,12 @@ export default function AdminDashboardPage() {
       if (Array.isArray(brnds)) setBrands(brnds);
       if (sets && Object.keys(sets).length > 0) {
         setSettings((prev) => ({ ...prev, ...sets }));
+        if (sets.free_shipping_threshold !== undefined) {
+          setFreeShippingInput(String(sets.free_shipping_threshold));
+        }
+        if (sets.flat_shipping_rate !== undefined) {
+          setFlatShippingInput(String(sets.flat_shipping_rate));
+        }
       }
       setInitialLoaded(true);
     } catch (e: any) {
@@ -341,8 +443,14 @@ export default function AdminDashboardPage() {
   // PRODUCT ACTIONS
   // ----------------------------------------------------
   const openNewProductModal = () => {
-    const defaultCat = categories.find((c) => c.slug === 'men-shirts') || categories[0];
+    const mainCats = [...categories]
+      .filter((c) => !c.parent_id)
+      .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
+    const defaultCat = mainCats[0];
     setProductMode('variant');
+    setProductPriceInput('');
+    setProductComparePriceInput('');
+    setProductStockInput('10');
     setEditingProduct({
       name: '',
       slug: '',
@@ -351,10 +459,13 @@ export default function AdminDashboardPage() {
       category_id: defaultCat?.id || '',
       category_slug: defaultCat?.slug || '',
       category_name: defaultCat?.name || '',
+      subcategory_id: '',
+      subcategory_slug: '',
+      subcategory_name: '',
       price: 0,
-      compare_at_price: 0,
+      compare_at_price: null,
       product_mode: 'variant',
-      stock: 0,
+      stock: 10,
       sizes: [],
       is_bestseller: false,
       is_featured: false,
@@ -373,14 +484,80 @@ export default function AdminDashboardPage() {
     setShowProductModal(true);
   };
 
+  const openEditProductModal = (p: Product) => {
+    const isVar = p.product_mode === 'variant' || Boolean(p.colors && p.colors.length > 0);
+    const resolvedStock =
+      p.stock !== undefined && p.stock !== null
+        ? Number(p.stock)
+        : (p.variants?.reduce((sum, v) => sum + (Number(v.inventory_quantity) || 0), 0) ?? 10);
+    setProductMode(isVar ? 'variant' : 'normal');
+    setProductPriceInput(p.price !== undefined && p.price !== null ? String(p.price) : '');
+    setProductComparePriceInput(
+      p.compare_at_price !== undefined && p.compare_at_price !== null && p.compare_at_price > 0
+        ? String(p.compare_at_price)
+        : ''
+    );
+    setProductStockInput(String(resolvedStock));
+    setEditingProduct({
+      ...p,
+      product_mode: isVar ? 'variant' : 'normal',
+      stock: resolvedStock,
+      sizes: p.sizes || p.variants?.map((v) => v.size) || [],
+      specifications: p.specifications ? [...p.specifications] : [],
+    });
+    setCustomImageUrl('');
+    setShowProductModal(true);
+  };
+
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingProduct) return;
+    if (!editingProduct || savingProduct) return;
 
-    // Auto-attach variant photos to product images if product level images are empty
-    let productToSave = { ...editingProduct };
-    if ((!productToSave.images || productToSave.images.length === 0) && productToSave.colors && productToSave.colors.length > 0) {
-      const colorWithImg = productToSave.colors.find((c) => (c.images && c.images.length > 0) || c.image_url);
+    if (uploadingImage) {
+      showNotification('Please wait for image upload to complete before saving.', 'error');
+      return;
+    }
+
+    const trimmedName = (editingProduct.name || '').trim();
+    if (!trimmedName) {
+      showNotification('Product name is required.', 'error');
+      return;
+    }
+
+    if (!editingProduct.category_id) {
+      showNotification('Please select a Main Category for this product.', 'error');
+      return;
+    }
+
+    const parsedPrice = productPriceInput.trim() === '' ? Number(editingProduct.price) || 0 : Number(productPriceInput);
+    if (Number.isNaN(parsedPrice) || parsedPrice < 0) {
+      showNotification('Please enter a valid selling price.', 'error');
+      return;
+    }
+
+    const parsedCompare =
+      productComparePriceInput.trim() === ''
+        ? null
+        : Math.max(0, Number(productComparePriceInput) || 0) || null;
+    const parsedStock = Math.max(
+      0,
+      productStockInput.trim() === '' ? Number(editingProduct.stock) || 0 : Number(productStockInput) || 0
+    );
+
+    const productToSave: Partial<Product> = {
+      ...editingProduct,
+      name: trimmedName,
+      price: parsedPrice,
+      compare_at_price: parsedCompare,
+      product_mode: productMode,
+      stock: productMode === 'normal' ? parsedStock : editingProduct.stock,
+    };
+
+    // In Variant Mode, ALWAYS sync product-level primary images from active color photos so edits/deletions update immediately
+    if (productMode === 'variant' && productToSave.colors && productToSave.colors.length > 0) {
+      const colorWithImg = productToSave.colors.find(
+        (c) => (c.images && c.images.length > 0) || c.image_url
+      );
       if (colorWithImg) {
         if (colorWithImg.images && colorWithImg.images.length > 0) {
           productToSave.images = colorWithImg.images.map((img, idx) => ({
@@ -388,24 +565,29 @@ export default function AdminDashboardPage() {
             product_id: productToSave.id || '',
             image_url: img.url,
             image_public_id: img.public_id || '',
-            alt_text: productToSave.name || 'Product Image',
+            alt_text: trimmedName,
             sort_order: idx + 1,
             is_primary: idx === 0,
           }));
         } else if (colorWithImg.image_url) {
-          productToSave.images = [{
-            id: `img-${Date.now()}-0`,
-            product_id: productToSave.id || '',
-            image_url: colorWithImg.image_url,
-            image_public_id: colorWithImg.image_public_id || '',
-            alt_text: productToSave.name || 'Product Image',
-            sort_order: 1,
-            is_primary: true,
-          }];
+          productToSave.images = [
+            {
+              id: `img-${Date.now()}-0`,
+              product_id: productToSave.id || '',
+              image_url: colorWithImg.image_url,
+              image_public_id: colorWithImg.image_public_id || '',
+              alt_text: trimmedName,
+              sort_order: 1,
+              is_primary: true,
+            },
+          ];
         }
+      } else {
+        productToSave.images = [];
       }
     }
 
+    setSavingProduct(true);
     try {
       const res = await fetch('/api/admin/products', {
         method: 'POST',
@@ -413,16 +595,31 @@ export default function AdminDashboardPage() {
         body: JSON.stringify(productToSave),
       });
 
-      if (res.ok) {
-        showNotification('Product saved successfully!');
-        setShowProductModal(false);
-        setEditingProduct(null);
-        loadData();
-      } else {
-        throw new Error('Failed to save product');
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to save product');
       }
+
+      if (data.product) {
+        setProducts((prev) => {
+          const exists = prev.some((p) => p.id === data.product.id);
+          if (exists) {
+            return prev.map((p) => (p.id === data.product.id ? data.product : p));
+          }
+          return [data.product, ...prev];
+        });
+      }
+
+      showNotification(
+        editingProduct.id ? 'Product updated successfully!' : 'Product added and published live!'
+      );
+      setShowProductModal(false);
+      setEditingProduct(null);
+      loadData();
     } catch (err: any) {
-      showNotification(err.message, 'error');
+      showNotification(err?.message || 'Failed to save product', 'error');
+    } finally {
+      setSavingProduct(false);
     }
   };
 
@@ -435,13 +632,18 @@ export default function AdminDashboardPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updated),
       });
-      if (res.ok) {
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (data.product) {
+          setProducts((prev) => prev.map((p) => (p.id === product.id ? data.product : p)));
+        }
         showNotification(`Updated "${product.name}"`);
       } else {
+        showNotification(data.error || 'Failed to update product', 'error');
         loadData();
       }
-    } catch (e) {
-      showNotification('Failed to update product', 'error');
+    } catch (e: any) {
+      showNotification(e?.message || 'Failed to update product', 'error');
       loadData();
     }
   };
@@ -457,17 +659,19 @@ export default function AdminDashboardPage() {
       onConfirm: async () => {
         setDeleteModalState((prev) => ({ ...prev, isDeleting: true }));
         try {
-          const res = await fetch(`/api/admin/products?id=${id}`, { method: 'DELETE' });
-          if (res.ok) {
+          const res = await fetch(`/api/admin/products?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            setProducts((prev) => prev.filter((p) => p.id !== id));
             showNotification('Product deleted');
             loadData();
             setDeleteModalState((prev) => ({ ...prev, isOpen: false, isDeleting: false }));
           } else {
-            showNotification('Failed to delete product', 'error');
+            showNotification(data.error || 'Failed to delete product', 'error');
             setDeleteModalState((prev) => ({ ...prev, isDeleting: false }));
           }
-        } catch (e) {
-          showNotification('Failed to delete product', 'error');
+        } catch (e: any) {
+          showNotification(e?.message || 'Failed to delete product', 'error');
           setDeleteModalState((prev) => ({ ...prev, isDeleting: false }));
         }
       },
@@ -568,45 +772,23 @@ export default function AdminDashboardPage() {
       onConfirm: async () => {
         setDeleteModalState((prev) => ({ ...prev, isDeleting: true }));
         try {
-          const res = await fetch(`/api/admin/categories?id=${id}`, { method: 'DELETE' });
-          if (res.ok) {
+          const res = await fetch(`/api/admin/categories?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            setCategories((prev) => prev.filter((c) => c.id !== id));
             showNotification('Category deleted');
             loadData();
             setDeleteModalState((prev) => ({ ...prev, isOpen: false, isDeleting: false }));
           } else {
-            showNotification('Failed to delete category', 'error');
+            showNotification(data.error || 'Failed to delete category', 'error');
             setDeleteModalState((prev) => ({ ...prev, isDeleting: false }));
           }
-        } catch (e) {
-          showNotification('Failed to delete category', 'error');
+        } catch (e: any) {
+          showNotification(e?.message || 'Failed to delete category', 'error');
           setDeleteModalState((prev) => ({ ...prev, isDeleting: false }));
         }
       },
     });
-  };
-
-  // ----------------------------------------------------
-  // BANNER ACTIONS
-  // ----------------------------------------------------
-  const handleSaveBanner = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingBanner) return;
-
-    try {
-      const res = await fetch('/api/admin/banners', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editingBanner),
-      });
-
-      if (res.ok) {
-        showNotification('Banner updated successfully!');
-        setEditingBanner(null);
-        loadData();
-      }
-    } catch (err: any) {
-      showNotification('Failed to update banner', 'error');
-    }
   };
 
   // ----------------------------------------------------
@@ -786,15 +968,33 @@ export default function AdminDashboardPage() {
     e.preventDefault();
     setSavingSettings(true);
     try {
+      const payload: SiteSettings = {
+        ...settings,
+        free_shipping_threshold:
+          freeShippingInput.trim() === ''
+            ? 0
+            : Math.max(0, Number(freeShippingInput) || 0),
+        flat_shipping_rate:
+          flatShippingInput.trim() === ''
+            ? 0
+            : Math.max(0, Number(flatShippingInput) || 0),
+      };
+
       const res = await fetch('/api/admin/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(settings),
+        body: JSON.stringify(payload),
       });
-      if (res.ok) {
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (data.settings) {
+          setSettings((prev) => ({ ...prev, ...data.settings }));
+          setFreeShippingInput(String(data.settings.free_shipping_threshold ?? payload.free_shipping_threshold));
+          setFlatShippingInput(String(data.settings.flat_shipping_rate ?? payload.flat_shipping_rate));
+        }
         showNotification('Store settings saved successfully!');
       } else {
-        throw new Error('Failed to save settings');
+        throw new Error(data.error || 'Failed to save settings');
       }
     } catch (err: any) {
       showNotification(err.message || 'Error saving settings', 'error');
@@ -808,23 +1008,28 @@ export default function AdminDashboardPage() {
   // ----------------------------------------------------
   const totalRevenue = orders
     .filter((o) => o.payment_status === 'paid')
-    .reduce((sum, o) => sum + o.total_amount, 0);
+    .reduce((sum, o) => sum + (Number(o.total_amount) || 0), 0);
 
   const pendingOrdersCount = orders.filter(
     (o) => o.status === 'pending' || o.status === 'confirmed' || o.status === 'processing'
   ).length;
 
   const filteredProducts = products.filter((p) => {
+    const q = productSearch.trim().toLowerCase();
     const matchesSearch =
-      !productSearch.trim() ||
-      p.name.toLowerCase().includes(productSearch.toLowerCase()) ||
-      p.sku?.toLowerCase().includes(productSearch.toLowerCase()) ||
-      p.category_name?.toLowerCase().includes(productSearch.toLowerCase());
+      !q ||
+      p.name.toLowerCase().includes(q) ||
+      (p.sku && p.sku.toLowerCase().includes(q)) ||
+      (p.category_name && p.category_name.toLowerCase().includes(q)) ||
+      (p.subcategory_name && p.subcategory_name.toLowerCase().includes(q)) ||
+      (p.brand_name && p.brand_name.toLowerCase().includes(q));
 
     const matchesCategory =
       productCategoryFilter === 'all' ||
       p.category_id === productCategoryFilter ||
-      p.category_slug === productCategoryFilter;
+      p.category_slug === productCategoryFilter ||
+      p.subcategory_id === productCategoryFilter ||
+      p.subcategory_slug === productCategoryFilter;
 
     const matchesStatus =
       productStatusFilter === 'all' ||
@@ -840,6 +1045,10 @@ export default function AdminDashboardPage() {
     .filter((c) => !c.parent_id)
     .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 
+  const sortedSubcategories = [...categories]
+    .filter((c) => Boolean(c.parent_id))
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
+
   const filteredOrders = orders.filter((o) => {
     const matchesStatus = orderStatusFilter === 'all' || o.status === orderStatusFilter;
     const matchesSearch =
@@ -851,10 +1060,46 @@ export default function AdminDashboardPage() {
     return matchesStatus && matchesSearch;
   });
 
-  const lowStockItems = products.flatMap((p) =>
-    (p.variants || [])
-      .filter((v) => v.inventory_quantity <= 5)
-      .map((v) => ({ product: p, variant: v }))
+  const lowStockItems: Array<{ product: Product; label: string; quantity: number }> = products.flatMap(
+    (p) => {
+      const alerts: Array<{ product: Product; label: string; quantity: number }> = [];
+      const isVar = p.product_mode === 'variant' || (Array.isArray(p.colors) && p.colors.length > 0);
+      if (isVar && Array.isArray(p.colors) && p.colors.length > 0) {
+        p.colors.forEach((c) => {
+          if (Array.isArray(c.sizes) && c.sizes.length > 0) {
+            c.sizes.forEach((s) => {
+              const qty = Number(s.stock) || 0;
+              if (qty <= 5) {
+                alerts.push({ product: p, label: `${c.name} • Size ${s.size}`, quantity: qty });
+              }
+            });
+          } else {
+            const qty = Number(c.stock) || 0;
+            if (qty <= 5) {
+              alerts.push({ product: p, label: `Color: ${c.name}`, quantity: qty });
+            }
+          }
+        });
+      } else if (p.product_mode === 'normal') {
+        const qty = Number(p.stock) || 0;
+        if (qty <= 5) {
+          alerts.push({ product: p, label: 'Shared Stock', quantity: qty });
+        }
+      } else if (Array.isArray(p.variants) && p.variants.length > 0) {
+        p.variants.forEach((v) => {
+          const qty = Number(v.inventory_quantity) || 0;
+          if (qty <= 5) {
+            alerts.push({ product: p, label: `Size: ${v.size}`, quantity: qty });
+          }
+        });
+      } else {
+        const qty = Number(p.stock) || 0;
+        if (qty <= 5) {
+          alerts.push({ product: p, label: 'Stock', quantity: qty });
+        }
+      }
+      return alerts;
+    }
   );
 
   // ----------------------------------------------------
@@ -1281,7 +1526,7 @@ export default function AdminDashboardPage() {
             return (
               <button
                 key={item.id}
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => selectTab(item.id)}
                 className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer ${
                   isActive
                     ? 'bg-[#143728] text-white shadow-xs'
@@ -1310,7 +1555,7 @@ export default function AdminDashboardPage() {
         <div className="p-4 border-t border-gray-200 space-y-2.5 bg-gray-50/50">
           <button
             onClick={() => {
-              setActiveTab('products');
+              selectTab('products');
               openNewProductModal();
             }}
             className="w-full py-2.5 px-4 bg-[#143728] hover:bg-[#0d261b] text-white text-xs font-semibold rounded-xl shadow-xs flex items-center justify-center gap-2 transition cursor-pointer"
@@ -1413,7 +1658,7 @@ export default function AdminDashboardPage() {
                     <button
                       key={item.id}
                       onClick={() => {
-                        setActiveTab(item.id);
+                        selectTab(item.id);
                         setMobileMenuOpen(false);
                       }}
                       className={`w-full flex items-center justify-between px-3.5 py-3 rounded-xl text-sm font-medium transition ${
@@ -1430,7 +1675,7 @@ export default function AdminDashboardPage() {
                             isActive ? 'bg-white/20 text-white' : 'bg-gray-100 text-gray-600'
                           }`}
                         >
-                          {item.badge}
+                          {!initialLoaded && loading ? '…' : item.badge}
                         </span>
                       )}
                     </button>
@@ -1470,7 +1715,7 @@ export default function AdminDashboardPage() {
           return (
             <button
               key={item.id}
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => selectTab(item.id)}
               className={`flex flex-col items-center justify-center py-1 px-2.5 shrink-0 rounded-lg transition ${
                 isActive ? 'text-[#143728] font-bold' : 'text-gray-500 font-medium'
               }`}
@@ -1566,7 +1811,7 @@ export default function AdminDashboardPage() {
                     <span>Add Product</span>
                   </button>
                   <button
-                    onClick={() => setActiveTab('banners')}
+                    onClick={() => selectTab('banners')}
                     className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs sm:text-sm font-semibold rounded-xl transition cursor-pointer"
                   >
                     Edit Banners
@@ -1592,7 +1837,7 @@ export default function AdminDashboardPage() {
                 </div>
 
                 <div
-                  onClick={() => setActiveTab('orders')}
+                  onClick={() => selectTab('orders')}
                   className="bg-white p-5 rounded-2xl border border-gray-200 shadow-2xs hover:border-gray-300 transition cursor-pointer"
                 >
                   <div className="flex items-center justify-between text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
@@ -1610,7 +1855,7 @@ export default function AdminDashboardPage() {
                 </div>
 
                 <div
-                  onClick={() => setActiveTab('products')}
+                  onClick={() => selectTab('products')}
                   className="bg-white p-5 rounded-2xl border border-gray-200 shadow-2xs hover:border-gray-300 transition cursor-pointer"
                 >
                   <div className="flex items-center justify-between text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
@@ -1628,7 +1873,7 @@ export default function AdminDashboardPage() {
                 </div>
 
                 <div
-                  onClick={() => setActiveTab('categories')}
+                  onClick={() => selectTab('categories')}
                   className="bg-white p-5 rounded-2xl border border-gray-200 shadow-2xs hover:border-gray-300 transition cursor-pointer"
                 >
                   <div className="flex items-center justify-between text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
@@ -1638,10 +1883,10 @@ export default function AdminDashboardPage() {
                     </div>
                   </div>
                   <p className="text-2xl sm:text-3xl font-bold text-gray-900">
-                    {!initialLoaded && loading ? '…' : categories.length}
+                    {!initialLoaded && loading ? '…' : mainCategoriesCount}
                   </p>
                   <p className="text-xs text-gray-500 mt-1">
-                    {categories.filter((c) => c.is_published).length} published categories
+                    {subcategoriesCount} subcategories • {categories.filter((c) => c.is_published).length} live
                   </p>
                 </div>
               </div>
@@ -1687,7 +1932,7 @@ export default function AdminDashboardPage() {
                 </button>
 
                 <button
-                  onClick={() => setActiveTab('banners')}
+                  onClick={() => selectTab('banners')}
                   className="p-4 bg-white hover:bg-gray-50 rounded-2xl border border-gray-200 flex items-center gap-3.5 text-left transition shadow-2xs cursor-pointer"
                 >
                   <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center flex-shrink-0">
@@ -1700,7 +1945,7 @@ export default function AdminDashboardPage() {
                 </button>
 
                 <button
-                  onClick={() => setActiveTab('settings')}
+                  onClick={() => selectTab('settings')}
                   className="p-4 bg-white hover:bg-gray-50 rounded-2xl border border-gray-200 flex items-center gap-3.5 text-left transition shadow-2xs cursor-pointer"
                 >
                   <div className="w-10 h-10 rounded-xl bg-purple-600 text-white flex items-center justify-center flex-shrink-0">
@@ -1723,7 +1968,7 @@ export default function AdminDashboardPage() {
                       <p className="text-xs text-gray-500">Live orders placed on the storefront</p>
                     </div>
                     <button
-                      onClick={() => setActiveTab('orders')}
+                      onClick={() => selectTab('orders')}
                       className="text-xs font-semibold text-[#143728] hover:underline flex items-center gap-1 cursor-pointer"
                     >
                       <span>View All</span>
@@ -1745,7 +1990,7 @@ export default function AdminDashboardPage() {
                         <div
                           key={o.id}
                           onClick={() => {
-                            setActiveTab('orders');
+                            selectTab('orders');
                             setExpandedOrderId(o.id);
                           }}
                           className="py-3.5 flex items-center justify-between hover:bg-gray-50 px-2 rounded-lg transition cursor-pointer"
@@ -1802,17 +2047,28 @@ export default function AdminDashboardPage() {
                       </div>
                     ) : (
                       <div className="space-y-2.5 max-h-60 overflow-y-auto">
-                        {lowStockItems.map(({ product, variant }, idx) => (
+                        {lowStockItems.map(({ product, label, quantity }, idx) => (
                           <div
-                            key={idx}
-                            className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between"
+                            key={`${product.id}-${label}-${idx}`}
+                            onClick={() => openEditProductModal(product)}
+                            className={`p-3 rounded-xl flex items-center justify-between cursor-pointer transition border ${
+                              quantity === 0
+                                ? 'bg-red-50 border-red-200 hover:bg-red-100/70'
+                                : 'bg-amber-50 border-amber-200 hover:bg-amber-100/70'
+                            }`}
                           >
-                            <div>
-                              <p className="text-xs font-bold text-gray-900">{product.name}</p>
-                              <p className="text-[11px] text-gray-600">Size: {variant.size}</p>
+                            <div className="min-w-0 pr-2">
+                              <p className="text-xs font-bold text-gray-900 truncate">{product.name}</p>
+                              <p className="text-[11px] text-gray-600 truncate">{label}</p>
                             </div>
-                            <span className="text-xs font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded-md">
-                              {variant.inventory_quantity} left
+                            <span
+                              className={`text-xs font-bold px-2 py-0.5 rounded-md shrink-0 ${
+                                quantity === 0
+                                  ? 'text-red-800 bg-red-100'
+                                  : 'text-amber-800 bg-amber-100'
+                              }`}
+                            >
+                              {quantity === 0 ? 'Out of stock' : `${quantity} left`}
                             </span>
                           </div>
                         ))}
@@ -1874,18 +2130,34 @@ export default function AdminDashboardPage() {
                     />
                   </div>
 
-                  {/* Category Dropdown */}
+                  {/* Category & Subcategory Dropdown */}
                   <select
                     value={productCategoryFilter}
                     onChange={(e) => setProductCategoryFilter(e.target.value)}
                     className="px-3.5 py-2 text-sm bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-[#143728] focus:outline-none text-gray-700 font-medium"
                   >
                     <option value="all">All Categories</option>
-                    {categories.map((cat) => (
-                      <option key={cat.id} value={cat.id}>
-                        {cat.name}
-                      </option>
-                    ))}
+                    {filteredCategories.length > 0 && (
+                      <optgroup label="Main Categories">
+                        {filteredCategories.map((cat) => (
+                          <option key={cat.id} value={cat.id}>
+                            {cat.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {sortedSubcategories.length > 0 && (
+                      <optgroup label="Subcategories">
+                        {sortedSubcategories.map((sub) => {
+                          const parent = categories.find((c) => c.id === sub.parent_id);
+                          return (
+                            <option key={sub.id} value={sub.id}>
+                              {sub.name}{parent ? ` (${parent.name})` : ''}
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    )}
                   </select>
                 </div>
 
@@ -1932,10 +2204,7 @@ export default function AdminDashboardPage() {
               ) : (
                 <div className="grid grid-cols-1 gap-3">
                   {filteredProducts.map((p) => {
-                    const totalStock = (p.variants || []).reduce(
-                      (sum, v) => sum + (Number(v.inventory_quantity) || 0),
-                      0
-                    );
+                    const totalStock = getProductTotalStock(p);
                     const discount =
                       p.compare_at_price && p.compare_at_price > p.price
                         ? Math.round(((p.compare_at_price - p.price) / p.compare_at_price) * 100)
@@ -1973,17 +2242,24 @@ export default function AdminDashboardPage() {
                                   {p.brand_name}
                                 </span>
                               )}
-                              <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-gray-100 text-gray-600">
-                                {p.category_name || p.category_slug}
-                              </span>
+                              {(p.category_name || p.category_slug) && (
+                                <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-gray-100 text-gray-600">
+                                  {p.category_name || p.category_slug}
+                                </span>
+                              )}
+                              {p.subcategory_name && (
+                                <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-emerald-50 text-[#143728] border border-emerald-100">
+                                  {p.subcategory_name}
+                                </span>
+                              )}
                             </div>
 
                             {/* Price & SKU */}
-                            <div className="flex items-center gap-2 mt-1">
+                            <div className="flex items-center gap-2 mt-1 flex-wrap">
                               <span className="text-sm font-bold text-gray-900">
                                 ₹{p.price.toLocaleString('en-IN')}
                               </span>
-                              {p.compare_at_price && (
+                              {p.compare_at_price && p.compare_at_price > p.price && (
                                 <span className="text-xs text-gray-400 line-through">
                                   ₹{p.compare_at_price.toLocaleString('en-IN')}
                                 </span>
@@ -1996,17 +2272,48 @@ export default function AdminDashboardPage() {
                               <span className="text-xs text-gray-400">• SKU: {p.sku}</span>
                             </div>
 
-                            {/* Variants & Stock */}
+                            {/* Variants, Colors & Accurate Stock */}
                             <div className="flex items-center gap-1.5 mt-2 flex-wrap">
-                              {(p.variants || []).map((v) => (
-                                <span
-                                  key={v.id || v.size}
-                                  className="text-[11px] font-medium px-2 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700"
-                                >
-                                  {v.size}: <strong>{v.inventory_quantity}</strong>
+                              {Array.isArray(p.colors) && p.colors.length > 0 && (
+                                <div className="inline-flex items-center gap-1 mr-1">
+                                  {p.colors.map((c) => (
+                                    <span
+                                      key={c.color_id || c.name}
+                                      title={`${c.name}: ${c.stock ?? 0} in stock`}
+                                      className="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700"
+                                    >
+                                      <span
+                                        className="w-2.5 h-2.5 rounded-full border border-black/20 inline-block"
+                                        style={{ backgroundColor: c.hex || '#000' }}
+                                      />
+                                      <span>{c.name}</span>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              {p.product_mode !== 'normal' &&
+                                (p.variants || []).map((v) => (
+                                  <span
+                                    key={v.id || v.size}
+                                    className="text-[11px] font-medium px-2 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700"
+                                  >
+                                    {v.size}: <strong>{v.inventory_quantity}</strong>
+                                  </span>
+                                ))}
+                              {p.product_mode === 'normal' && Array.isArray(p.sizes) && p.sizes.length > 0 && (
+                                <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700">
+                                  Sizes: {p.sizes.join(', ')}
                                 </span>
-                              ))}
-                              <span className="text-xs text-gray-500 ml-1">
+                              )}
+                              <span
+                                className={`text-xs font-semibold ml-1 ${
+                                  totalStock === 0
+                                    ? 'text-red-600'
+                                    : totalStock <= 5
+                                      ? 'text-amber-700'
+                                      : 'text-gray-500'
+                                }`}
+                              >
                                 ({totalStock} total in stock)
                               </span>
                             </div>
@@ -2073,19 +2380,7 @@ export default function AdminDashboardPage() {
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => {
-                                const isVar = p.product_mode === 'variant' || Boolean(p.colors && p.colors.length > 0);
-                                setProductMode(isVar ? 'variant' : 'normal');
-                                setEditingProduct({
-                                  ...p,
-                                  product_mode: isVar ? 'variant' : 'normal',
-                                  stock: p.stock !== undefined ? p.stock : (p.variants?.reduce((sum, v) => sum + (v.inventory_quantity || 0), 0) ?? 25),
-                                  sizes: p.sizes || p.variants?.map((v) => v.size) || [],
-                                  specifications: p.specifications ? [...p.specifications] : [],
-                                });
-                                setCustomImageUrl('');
-                                setShowProductModal(true);
-                              }}
+                              onClick={() => openEditProductModal(p)}
                               className="px-3 py-1.5 bg-gray-100 hover:bg-[#143728] hover:text-white text-gray-800 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
                             >
                               <Edit2 className="w-3.5 h-3.5" />
@@ -2724,13 +3019,18 @@ export default function AdminDashboardPage() {
                         </label>
                         <input
                           type="number"
-                          value={settings.free_shipping_threshold}
-                          onChange={(e) =>
-                            setSettings({
-                              ...settings,
-                              free_shipping_threshold: Number(e.target.value),
-                            })
-                          }
+                          min="0"
+                          value={freeShippingInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setFreeShippingInput(val);
+                            if (val !== '' && !Number.isNaN(Number(val))) {
+                              setSettings({
+                                ...settings,
+                                free_shipping_threshold: Math.max(0, Number(val)),
+                              });
+                            }
+                          }}
                           className="w-full px-3.5 py-2 text-sm border border-gray-300 rounded-xl focus:border-[#143728] focus:outline-none"
                         />
                       </div>
@@ -2741,13 +3041,18 @@ export default function AdminDashboardPage() {
                         </label>
                         <input
                           type="number"
-                          value={settings.flat_shipping_rate}
-                          onChange={(e) =>
-                            setSettings({
-                              ...settings,
-                              flat_shipping_rate: Number(e.target.value),
-                            })
-                          }
+                          min="0"
+                          value={flatShippingInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setFlatShippingInput(val);
+                            if (val !== '' && !Number.isNaN(Number(val))) {
+                              setSettings({
+                                ...settings,
+                                flat_shipping_rate: Math.max(0, Number(val)),
+                              });
+                            }
+                          }}
                           className="w-full px-3.5 py-2 text-sm border border-gray-300 rounded-xl focus:border-[#143728] focus:outline-none"
                         />
                       </div>
@@ -2757,7 +3062,7 @@ export default function AdminDashboardPage() {
                       <button
                         type="submit"
                         disabled={savingSettings}
-                        className="px-6 py-3 bg-[#143728] hover:bg-[#0d261b] text-white text-sm font-semibold rounded-xl shadow-sm transition cursor-pointer"
+                        className="px-6 py-3 bg-[#143728] hover:bg-[#0d261b] text-white text-sm font-semibold rounded-xl shadow-sm transition cursor-pointer disabled:opacity-60"
                       >
                         {savingSettings ? 'Saving Changes...' : 'Save Store Settings'}
                       </button>
@@ -2775,8 +3080,8 @@ export default function AdminDashboardPage() {
                     <div className="space-y-3 text-xs">
                       <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
                         <div>
-                          <p className="font-bold text-gray-900">Supabase Database</p>
-                          <p className="text-gray-600 mt-0.5">vvwizaunsdtnkocwjgwi</p>
+                          <p className="font-bold text-gray-900">Encrypted Cloud Store</p>
+                          <p className="text-gray-600 mt-0.5">AES-256 live catalog persistence</p>
                         </div>
                         <span className="px-2.5 py-1 rounded-full bg-emerald-600 text-white font-bold text-[10px]">
                           CONNECTED
@@ -2785,7 +3090,7 @@ export default function AdminDashboardPage() {
 
                       <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
                         <div>
-                          <p className="font-bold text-gray-900">Cloudinary CDN</p>
+                          <p className="font-bold text-gray-900">Cloudinary Media CDN</p>
                           <p className="text-gray-600 mt-0.5">Cloud: fb7zpbif</p>
                         </div>
                         <span className="px-2.5 py-1 rounded-full bg-emerald-600 text-white font-bold text-[10px]">
@@ -2793,23 +3098,23 @@ export default function AdminDashboardPage() {
                         </span>
                       </div>
 
-                      <div className="p-3.5 rounded-xl bg-gray-50 border border-gray-200 flex items-center justify-between">
+                      <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
                         <div>
                           <p className="font-bold text-gray-900">Razorpay Gateway</p>
-                          <p className="text-gray-500 mt-0.5">HMAC signature verified</p>
+                          <p className="text-gray-600 mt-0.5">HMAC signature verified</p>
                         </div>
-                        <span className="px-2.5 py-1 rounded-full bg-gray-200 text-gray-700 font-bold text-[10px]">
-                          READY
+                        <span className="px-2.5 py-1 rounded-full bg-emerald-600 text-white font-bold text-[10px]">
+                          ACTIVE
                         </span>
                       </div>
 
-                      <div className="p-3.5 rounded-xl bg-gray-50 border border-gray-200 flex items-center justify-between">
+                      <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
                         <div>
-                          <p className="font-bold text-gray-900">Transactional Email Service</p>
-                          <p className="text-gray-500 mt-0.5">Order confirmation emails</p>
+                          <p className="font-bold text-gray-900">Brevo SMTP Email</p>
+                          <p className="text-gray-600 mt-0.5">Order &amp; OTP notifications</p>
                         </div>
-                        <span className="px-2.5 py-1 rounded-full bg-gray-200 text-gray-700 font-bold text-[10px]">
-                          READY
+                        <span className="px-2.5 py-1 rounded-full bg-emerald-600 text-white font-bold text-[10px]">
+                          ACTIVE
                         </span>
                       </div>
                     </div>
@@ -2994,16 +3299,18 @@ export default function AdminDashboardPage() {
                       required
                       placeholder="Enter product name"
                       value={editingProduct.name || ''}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        const generatedSlug = nextName
+                          .toLowerCase()
+                          .replace(/[^a-z0-9]+/g, '-')
+                          .replace(/(^-|-$)/g, '');
                         setEditingProduct({
                           ...editingProduct,
-                          name: e.target.value,
-                          slug: e.target.value
-                            .toLowerCase()
-                            .replace(/[^a-z0-9]+/g, '-')
-                            .replace(/(^-|-$)/g, ''),
-                        })
-                      }
+                          name: nextName,
+                          slug: !editingProduct.id || !editingProduct.slug ? generatedSlug : editingProduct.slug,
+                        });
+                      }}
                       className="w-full px-3.5 py-2.5 text-sm border border-gray-300 rounded-xl focus:border-[#143728] focus:outline-none"
                     />
                   </div>
@@ -3044,23 +3351,27 @@ export default function AdminDashboardPage() {
                       Main Category *
                     </label>
                     <select
+                      required
                       value={editingProduct.category_id || ''}
                       onChange={(e) => {
-                        const cat = categories.find((c) => c.id === e.target.value);
+                        const nextCatId = e.target.value;
+                        const cat = categories.find((c) => c.id === nextCatId);
+                        const changedCategory = nextCatId !== editingProduct.category_id;
                         setEditingProduct({
                           ...editingProduct,
-                          category_id: e.target.value,
+                          category_id: nextCatId,
                           category_slug: cat?.slug || '',
                           category_name: cat?.name || '',
                           subcategory_id: '',
                           subcategory_slug: '',
                           subcategory_name: '',
+                          ...(changedCategory ? { sizes: [], variants: [] } : {}),
                         });
                       }}
                       className="w-full px-3.5 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:border-[#143728] focus:outline-none"
                     >
                       <option value="">-- Select Main Category --</option>
-                      {categories.filter((c) => !c.parent_id).map((c) => (
+                      {filteredCategories.map((c) => (
                         <option key={c.id} value={c.id}>
                           {c.name}
                         </option>
@@ -3087,7 +3398,7 @@ export default function AdminDashboardPage() {
                       className="w-full px-3.5 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:border-[#143728] focus:outline-none disabled:bg-gray-100 disabled:text-gray-400"
                     >
                       <option value="">-- Select Subcategory (Optional) --</option>
-                      {categories
+                      {sortedSubcategories
                         .filter((s) => s.parent_id === editingProduct.category_id)
                         .map((s) => (
                           <option key={s.id} value={s.id}>
@@ -3109,10 +3420,15 @@ export default function AdminDashboardPage() {
                     type="number"
                     min="0"
                     required
-                    value={editingProduct.price !== undefined && editingProduct.price !== null ? editingProduct.price : 0}
-                    onChange={(e) =>
-                      setEditingProduct({ ...editingProduct, price: e.target.value === '' ? 0 : Number(e.target.value) })
-                    }
+                    placeholder="e.g. 1499"
+                    value={productPriceInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setProductPriceInput(val);
+                      if (val !== '' && !Number.isNaN(Number(val))) {
+                        setEditingProduct({ ...editingProduct, price: Math.max(0, Number(val)) });
+                      }
+                    }}
                     className="w-full px-3 py-2 text-sm bg-white border border-gray-300 rounded-xl font-bold"
                   />
                 </div>
@@ -3124,13 +3440,17 @@ export default function AdminDashboardPage() {
                   <input
                     type="number"
                     min="0"
-                    value={editingProduct.compare_at_price !== undefined && editingProduct.compare_at_price !== null ? editingProduct.compare_at_price : 0}
-                    onChange={(e) =>
-                      setEditingProduct({
-                        ...editingProduct,
-                        compare_at_price: e.target.value === '' ? 0 : Number(e.target.value),
-                      })
-                    }
+                    placeholder="Optional"
+                    value={productComparePriceInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setProductComparePriceInput(val);
+                      if (val === '') {
+                        setEditingProduct({ ...editingProduct, compare_at_price: null });
+                      } else if (!Number.isNaN(Number(val))) {
+                        setEditingProduct({ ...editingProduct, compare_at_price: Math.max(0, Number(val)) });
+                      }
+                    }}
                     className="w-full px-3 py-2 text-sm bg-white border border-gray-300 rounded-xl"
                   />
                 </div>
@@ -3176,9 +3496,12 @@ export default function AdminDashboardPage() {
                           type="number"
                           min="0"
                           required
-                          value={editingProduct.stock ?? 25}
+                          placeholder="0"
+                          value={productStockInput}
                           onChange={(e) => {
-                            const val = Math.max(0, Number(e.target.value) || 0);
+                            const raw = e.target.value;
+                            setProductStockInput(raw);
+                            const val = raw === '' ? 0 : Math.max(0, Number(raw) || 0);
                             setEditingProduct({
                               ...editingProduct,
                               stock: val,
@@ -3415,6 +3738,7 @@ export default function AdminDashboardPage() {
                                 showNotification(err.message, 'error');
                               } finally {
                                 setUploadingImage(false);
+                                e.target.value = '';
                               }
                             }}
                           />
@@ -3716,6 +4040,7 @@ export default function AdminDashboardPage() {
                                           showNotification(err.message, 'error');
                                         } finally {
                                           setUploadingImage(false);
+                                          e.target.value = '';
                                         }
                                       }}
                                     />
@@ -3764,6 +4089,7 @@ export default function AdminDashboardPage() {
                                                 ...updatedColors[cIdx],
                                                 images: imgs,
                                                 image_url: imgs[0]?.url,
+                                                image_public_id: imgs[0]?.public_id || '',
                                               };
                                               setEditingProduct({ ...editingProduct, colors: updatedColors });
                                             }}
@@ -3786,6 +4112,7 @@ export default function AdminDashboardPage() {
                                                 ...updatedColors[cIdx],
                                                 images: imgs,
                                                 image_url: imgs[0]?.url,
+                                                image_public_id: imgs[0]?.public_id || '',
                                               };
                                               setEditingProduct({ ...editingProduct, colors: updatedColors });
                                             }}
@@ -3827,9 +4154,62 @@ export default function AdminDashboardPage() {
                               </span>
 
                               {catSizes.length === 0 ? (
-                                <p className="text-[11px] text-amber-700 italic">
-                                  No sizes found in category "{editingProduct.category_name || 'selected'}". Configure sizes in Product Sizes tab first.
-                                </p>
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 bg-gray-50 rounded-xl border border-gray-200">
+                                  <div>
+                                    <p className="text-xs font-semibold text-gray-800">
+                                      Direct Stock for {cv.name} (One Size)
+                                    </p>
+                                    <p className="text-[11px] text-gray-500">
+                                      No sizes configured for &quot;{editingProduct.category_name || 'selected'}&quot; — set color stock directly here or add sizes in Product Sizes.
+                                    </p>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 bg-white rounded-lg border border-gray-300 p-1 shrink-0 self-start sm:self-auto">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const updatedColors = [...(editingProduct.colors || [])];
+                                        updatedColors[cIdx] = {
+                                          ...updatedColors[cIdx],
+                                          stock: Math.max(0, (Number(cv.stock) || 0) - 1),
+                                        };
+                                        setEditingProduct({ ...editingProduct, colors: updatedColors });
+                                      }}
+                                      disabled={(Number(cv.stock) || 0) <= 0}
+                                      className="w-7 h-7 rounded bg-gray-100 hover:bg-gray-200 disabled:opacity-30 text-gray-700 flex items-center justify-center font-bold text-xs cursor-pointer"
+                                    >
+                                      −
+                                    </button>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      placeholder="0"
+                                      value={cv.stock === 0 ? '' : (cv.stock ?? '')}
+                                      onChange={(e) => {
+                                        const updatedColors = [...(editingProduct.colors || [])];
+                                        updatedColors[cIdx] = {
+                                          ...updatedColors[cIdx],
+                                          stock: e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0),
+                                        };
+                                        setEditingProduct({ ...editingProduct, colors: updatedColors });
+                                      }}
+                                      className="w-14 text-center text-xs font-bold text-gray-900 bg-transparent focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const updatedColors = [...(editingProduct.colors || [])];
+                                        updatedColors[cIdx] = {
+                                          ...updatedColors[cIdx],
+                                          stock: (Number(cv.stock) || 0) + 1,
+                                        };
+                                        setEditingProduct({ ...editingProduct, colors: updatedColors });
+                                      }}
+                                      className="w-7 h-7 rounded bg-gray-100 hover:bg-gray-200 text-gray-700 flex items-center justify-center font-bold text-xs cursor-pointer"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
                               ) : (
                                 <div className="space-y-2">
                                   {/* Size Selection Pills */}
@@ -3976,8 +4356,8 @@ export default function AdminDashboardPage() {
                                                 <input
                                                   type="number"
                                                   min="0"
-                                                  value={sz.stock}
-                                                  onChange={(e) => updateSizeStock(Math.max(0, Number(e.target.value) || 0))}
+                                                  value={sz.stock === 0 ? '' : sz.stock}
+                                                  onChange={(e) => updateSizeStock(e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0))}
                                                   className="w-full text-center text-xs font-bold text-gray-900 bg-transparent focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                                   placeholder="0"
                                                 />
@@ -4258,9 +4638,19 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-6 py-2.5 rounded-xl bg-[#143728] hover:bg-[#0d261b] text-white font-semibold shadow-sm cursor-pointer"
+                  disabled={savingProduct || uploadingImage}
+                  className="px-6 py-2.5 rounded-xl bg-[#143728] hover:bg-[#0d261b] text-white font-semibold shadow-sm cursor-pointer disabled:opacity-60 flex items-center gap-2"
                 >
-                  Save Product
+                  {savingProduct ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>Saving Product...</span>
+                    </>
+                  ) : uploadingImage ? (
+                    <span>Uploading Photos...</span>
+                  ) : (
+                    <span>{editingProduct.id ? 'Update Product' : 'Save Product'}</span>
+                  )}
                 </button>
               </div>
             </form>
@@ -4420,6 +4810,7 @@ export default function AdminDashboardPage() {
                           showNotification(err.message, 'error');
                         } finally {
                           setUploadingImage(false);
+                          e.target.value = '';
                         }
                       }}
                     />
@@ -4441,154 +4832,6 @@ export default function AdminDashboardPage() {
                   className="px-5 py-2 rounded-xl bg-[#143728] hover:bg-[#0d261b] text-white font-semibold cursor-pointer disabled:opacity-60"
                 >
                   {savingCategory ? 'Saving...' : 'Save Category'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* ====================================================
-          MODAL 3: EDIT BANNER MODAL
-      ==================================================== */}
-      {editingBanner && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl border border-gray-200 max-w-lg w-full p-6 shadow-2xl font-sans max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-3 border-b border-gray-200 mb-4">
-              <div>
-                <h3 className="text-lg font-bold text-gray-900">Edit Homepage Banner</h3>
-                <p className="text-xs text-gray-500 uppercase font-semibold">
-                  Section: {editingBanner.section}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditingBanner(null)}
-                className="p-1.5 text-gray-400 hover:text-gray-700 rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveBanner} className="space-y-4 text-xs">
-              {/* Banner Image Preview & Upload */}
-              <div className="bg-gray-50 p-3.5 rounded-xl border border-gray-200 space-y-2.5">
-                <label className="block font-bold text-gray-800">Banner Visual</label>
-                {editingBanner.image_url && (
-                  <div className="relative w-full h-36 rounded-xl overflow-hidden bg-white border border-gray-200">
-                    <Image
-                      src={editingBanner.image_url}
-                      alt="Banner preview"
-                      fill
-                      sizes="400px"
-                      className="object-cover"
-                    />
-                  </div>
-                )}
-                <label className="flex items-center justify-center gap-2 px-4 py-2.5 bg-white border-2 border-dashed border-gray-300 hover:border-[#143728] rounded-xl cursor-pointer transition">
-                  <UploadCloud className="w-4 h-4 text-[#143728]" />
-                  <span className="font-semibold text-gray-700">
-                    {uploadingImage ? 'Uploading to Cloudinary...' : 'Upload New Banner Image'}
-                  </span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0];
-                      if (!file) return;
-                      setUploadingImage(true);
-                      try {
-                        const uploaded = await handleFileUpload(file, 'notions/banners');
-                        setEditingBanner({
-                          ...editingBanner,
-                          image_url: uploaded.url,
-                          image_public_id: uploaded.public_id,
-                        });
-                        showNotification('Banner image uploaded!');
-                      } catch (err: any) {
-                        showNotification(err.message, 'error');
-                      } finally {
-                        setUploadingImage(false);
-                      }
-                    }}
-                  />
-                </label>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold text-gray-700 mb-1">Headline / Title</label>
-                  <input
-                    type="text"
-                    value={editingBanner.title || ''}
-                    onChange={(e) => setEditingBanner({ ...editingBanner, title: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-gray-700 mb-1">Subtitle / Tag</label>
-                  <input
-                    type="text"
-                    value={editingBanner.subtitle || ''}
-                    onChange={(e) =>
-                      setEditingBanner({ ...editingBanner, subtitle: e.target.value })
-                    }
-                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-xl"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-semibold text-gray-700 mb-1">Supporting Text</label>
-                <input
-                  type="text"
-                  value={editingBanner.description || ''}
-                  onChange={(e) =>
-                    setEditingBanner({ ...editingBanner, description: e.target.value })
-                  }
-                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-xl"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold text-gray-700 mb-1">CTA Button Text</label>
-                  <input
-                    type="text"
-                    value={editingBanner.cta_label || ''}
-                    onChange={(e) =>
-                      setEditingBanner({ ...editingBanner, cta_label: e.target.value })
-                    }
-                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-gray-700 mb-1">Destination URL</label>
-                  <input
-                    type="text"
-                    value={editingBanner.cta_url || ''}
-                    onChange={(e) =>
-                      setEditingBanner({ ...editingBanner, cta_url: e.target.value })
-                    }
-                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-xl font-mono"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-3 border-t border-gray-200">
-                <button
-                  type="button"
-                  onClick={() => setEditingBanner(null)}
-                  className="px-4 py-2 rounded-xl border border-gray-300 text-gray-700 font-semibold"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 rounded-xl bg-[#143728] text-white font-semibold"
-                >
-                  Save Banner Changes
                 </button>
               </div>
             </form>

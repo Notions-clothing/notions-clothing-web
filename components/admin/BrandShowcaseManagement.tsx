@@ -54,7 +54,7 @@ export default function BrandShowcaseManagement({
   const fetchShowcase = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/admin/brand-showcase');
+      const res = await fetch('/api/admin/brand-showcase', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (data) {

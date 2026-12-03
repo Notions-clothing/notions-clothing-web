@@ -10,7 +10,7 @@ const NO_CACHE_HEADERS = {
 
 export async function GET() {
   try {
-    const showcase = await getBrandShowcase();
+    const showcase = await getBrandShowcase({ forceFresh: true });
     return NextResponse.json(showcase, { headers: NO_CACHE_HEADERS });
   } catch (err: any) {
     return NextResponse.json(

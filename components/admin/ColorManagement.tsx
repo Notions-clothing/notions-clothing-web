@@ -54,17 +54,24 @@ export default function ColorManagement({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingColor || !editingColor.name || !editingColor.hex) {
+    if (!editingColor || !editingColor.name?.trim() || !editingColor.hex?.trim()) {
       showNotification('Color name and HEX value are required', 'error');
       return;
     }
+
+    const rawHex = editingColor.hex.trim();
+    const normalizedHex = rawHex.startsWith('#') ? rawHex : `#${rawHex}`;
 
     setSaving(true);
     try {
       const res = await fetch('/api/admin/colors', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editingColor),
+        body: JSON.stringify({
+          ...editingColor,
+          name: editingColor.name.trim(),
+          hex: normalizedHex,
+        }),
       });
 
       if (!res.ok) {
@@ -125,7 +132,10 @@ export default function ColorManagement({
         body: JSON.stringify(updated),
       });
 
-      if (!res.ok) throw new Error('Failed to update status');
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error || 'Failed to update status');
+      }
 
       showNotification(`Color "${color.name}" ${updated.is_active ? 'activated' : 'deactivated'}.`);
       onRefresh();

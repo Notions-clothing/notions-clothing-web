@@ -20,6 +20,12 @@ export async function GET() {
 export async function POST(request: Request) {
   try {
     const data = await request.json();
+    if (!data?.name || !String(data.name).trim()) {
+      return NextResponse.json(
+        { error: 'Product name is required.' },
+        { status: 400, headers: NO_CACHE_HEADERS }
+      );
+    }
     const saved = await saveProduct(data);
     revalidatePath('/', 'layout');
     return NextResponse.json({ success: true, product: saved }, { headers: NO_CACHE_HEADERS });

@@ -642,6 +642,7 @@ export default function SubcategoryManagement({
                           showNotification(err.message || 'Upload failed', 'error');
                         } finally {
                           setUploadingImage(false);
+                          e.target.value = '';
                         }
                       }}
                     />

@@ -36,6 +36,7 @@ export default function BrandManagement({
 }: BrandManagementProps) {
   const [showModal, setShowModal] = useState(false);
   const [editingBrand, setEditingBrand] = useState<Partial<Brand> | null>(null);
+  const [sortOrderInput, setSortOrderInput] = useState<string>('1');
   const [saving, setSaving] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -52,21 +53,24 @@ export default function BrandManagement({
     isDeleting: false,
   });
 
-  // Filtered brands
-  const filteredBrands = brands.filter((b) => {
-    const matchesSearch =
-      b.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      b.slug.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (b.description && b.description.toLowerCase().includes(searchQuery.toLowerCase()));
+  // Filtered & sorted brands
+  const filteredBrands = [...brands]
+    .filter((b) => {
+      const matchesSearch =
+        b.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        b.slug.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (b.description && b.description.toLowerCase().includes(searchQuery.toLowerCase()));
 
-    if (!matchesSearch) return false;
+      if (!matchesSearch) return false;
 
-    if (statusFilter === 'active') return b.is_active !== false;
-    if (statusFilter === 'disabled') return b.is_active === false;
-    return true;
-  });
+      if (statusFilter === 'active') return b.is_active !== false;
+      if (statusFilter === 'disabled') return b.is_active === false;
+      return true;
+    })
+    .sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
 
   const handleOpenAdd = () => {
+    const nextOrder = brands.length + 1;
     setEditingBrand({
       name: '',
       slug: '',
@@ -77,13 +81,15 @@ export default function BrandManagement({
       banner_public_id: '',
       website_url: '',
       is_active: true,
-      sort_order: brands.length + 1,
+      sort_order: nextOrder,
     });
+    setSortOrderInput(String(nextOrder));
     setShowModal(true);
   };
 
   const handleOpenEdit = (brand: Brand) => {
     setEditingBrand({ ...brand });
+    setSortOrderInput(String(brand.sort_order ?? 1));
     setShowModal(true);
   };
 
@@ -94,12 +100,20 @@ export default function BrandManagement({
       return;
     }
 
+    const parsedOrder = parseInt(sortOrderInput, 10);
+    const finalSortOrder = Number.isNaN(parsedOrder)
+      ? (editingBrand.sort_order ?? brands.length + 1)
+      : Math.max(0, parsedOrder);
+
     try {
       setSaving(true);
       const res = await fetch('/api/admin/brands', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editingBrand),
+        body: JSON.stringify({
+          ...editingBrand,
+          sort_order: finalSortOrder,
+        }),
       });
 
       const json = await res.json();
@@ -410,7 +424,7 @@ export default function BrandManagement({
                     setEditingBrand({
                       ...editingBrand,
                       name: nameVal,
-                      slug: autoSlug,
+                      slug: !editingBrand.id || !editingBrand.slug ? autoSlug : editingBrand.slug,
                     });
                   }}
                   className="w-full px-3.5 py-2.5 text-sm border border-gray-300 rounded-xl focus:border-[#143728] focus:outline-none"
@@ -497,6 +511,7 @@ export default function BrandManagement({
                           showNotification(err.message || 'Failed to upload cover image', 'error');
                         } finally {
                           setUploadingBanner(false);
+                          e.target.value = '';
                         }
                       }}
                     />
@@ -511,14 +526,18 @@ export default function BrandManagement({
                 </label>
                 <input
                   type="number"
-                  min="1"
-                  value={editingBrand.sort_order ?? 1}
-                  onChange={(e) =>
-                    setEditingBrand({
-                      ...editingBrand,
-                      sort_order: Math.max(1, parseInt(e.target.value, 10) || 1),
-                    })
-                  }
+                  min="0"
+                  value={sortOrderInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSortOrderInput(val);
+                    if (val !== '' && !Number.isNaN(Number(val))) {
+                      setEditingBrand({
+                        ...editingBrand,
+                        sort_order: Math.max(0, Number(val)),
+                      });
+                    }
+                  }}
                   className="w-full sm:w-48 px-3.5 py-2.5 text-sm border border-gray-300 rounded-xl focus:border-[#143728] focus:outline-none"
                 />
               </div>

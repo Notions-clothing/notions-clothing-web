@@ -30,6 +30,14 @@ export default function AllProductsSection({
   const sentinelRef = useRef<HTMLDivElement>(null);
   const isFetchingRef = useRef(false);
 
+  // Sync displayed list when server props refresh (e.g. after adding a product and returning home)
+  useEffect(() => {
+    if (!infiniteScrollActive) {
+      setProducts(initialProducts.slice(0, 10));
+      setHasMore(initialHasMore !== undefined ? initialHasMore : initialProducts.length > 10);
+    }
+  }, [initialProducts, initialHasMore, infiniteScrollActive]);
+
   // Fetch next batch of 15 products
   const fetchNextBatch = async (isFirstViewAll: boolean = false) => {
     if (isFetchingRef.current || (!hasMore && !isFirstViewAll)) return;
